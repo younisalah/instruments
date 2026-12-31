@@ -443,9 +443,21 @@ function doDelete(now) {
 }
 
 function finalizeStroke(now) {
-  const pts = S.stroke;
+  const all = S.stroke;
   S.stroke = [];
-  if (!pts || pts.length < 6) return;
+  S.pendingBreak = false;
+  if (!all || all.length < 6) return;
+  // dots split the ink: the longest unbroken line is the shape
+  const runs = [];
+  let run = [];
+  for (const q of all) {
+    if (q.brk) { if (run.length) runs.push(run); run = []; continue; }
+    run.push(q);
+  }
+  if (run.length) runs.push(run);
+  runs.sort((a, b) => b.length - a.length);
+  const pts = runs[0] || all;
+  if (pts.length < 6) return;
   createFromStroke(pts);
 }
 
@@ -635,18 +647,26 @@ function update(now) {
     // an instrument plays whenever the finger is on it, whatever the finger count
     const overInstrument = instrumentAt(p) !== null;
     touchFrame(p, S.prevTip, now);
+    // a bent finger is a deliberate dot, and it works even though bending
+    // drops the finger count to zero
+    if (!overInstrument && isPressing()) {
+      const ld = S.dots[S.dots.length - 1];
+      if (!ld || Math.hypot(p.x - ld.x, p.y - ld.y) > 14) {
+        S.dots.push({ x: p.x, y: p.y, t: now });
+        if (S.dots.length > 80) S.dots.shift();
+      }
+      S.pendingBreak = true;
+      S.strokeBlocked = false;
+    }
     if (S.mode === 1) {
       if (!overInstrument) S.strokeBlocked = false;
-      if (!overInstrument && !S.strokeBlocked && isPressing()) {
-        // a bent finger places a dot on purpose
-        const ld = S.dots[S.dots.length - 1];
-        if (!ld || Math.hypot(p.x - ld.x, p.y - ld.y) > 14) {
-          S.dots.push({ x: p.x, y: p.y, t: now });
-          if (S.dots.length > 80) S.dots.shift();
-        }
-      } else if (!overInstrument && !S.strokeBlocked) {
+      if (!overInstrument && !S.strokeBlocked && !isPressing()) {
+      if (S.pendingBreak) {
+        S.pendingBreak = false;
+        if (S.stroke.length) S.stroke.push({ x: p.x, y: p.y, t: now, brk: true });
+      }
       const last = S.stroke[S.stroke.length - 1];
-      const jump = last ? Math.hypot(p.x - last.x, p.y - last.y) : 0;
+      const jump = last && !last.brk ? Math.hypot(p.x - last.x, p.y - last.y) : 0;
       if (last && jump > Math.max(150, view.w * 0.16)) {
         // a big jump = the hand was lost and came back, or another hand: close the stroke
         finalizeStroke(now);
@@ -861,7 +881,13 @@ function drawStroke() {
   const raw = S.stroke;
   if (!raw || raw.length < 2) return;
   // straight segments only: the path is simplified to its corners, no curves
-  const pts = simplifyPath(raw, 6);
+  const runs = [];
+  let run = [];
+  for (const q of raw) {
+    if (q.brk) { if (run.length > 1) runs.push(run); run = []; continue; }
+    run.push(q);
+  }
+  if (run.length > 1) runs.push(run);
   ctx.save();
   ctx.lineCap = 'butt';
   ctx.lineJoin = 'miter';
@@ -870,10 +896,14 @@ function drawStroke() {
   ctx.shadowBlur = 18;
   ctx.strokeStyle = 'rgba(250,250,250,.95)';
   ctx.lineWidth = 3.5;
-  ctx.beginPath();
-  ctx.moveTo(pts[0].x, pts[0].y);
-  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
-  ctx.stroke();
+  for (const r of runs) {
+    const pts = simplifyPath(r, 6);
+    if (pts.length < 2) continue;
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, pts[0].y);
+    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+    ctx.stroke();
+  }
   ctx.restore();
 }
 
