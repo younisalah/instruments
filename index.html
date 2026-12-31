@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#212121" />
 <title>HANDS</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 fill=%27%23212121%27/%3E%3Ctext x=%2732%27 y=%2744%27 font-family=%27Georgia,serif%27 font-size=%2734%27 fill=%27%23FAFAFA%27 text-anchor=%27middle%27%3EH%3C/text%3E%3C/svg%3E" />
-<link rel="stylesheet" href="style.css?v=13" />
+<link rel="stylesheet" href="style.css?v=14" />
 </head>
 <body>
   <div id="app">
@@ -22,6 +22,14 @@
       <div class="chip ghost" id="fpsChip">—</div>
     </header>
 
+    <div id="picker" class="picker">
+      <span class="tag">Add</span>
+      <button data-inst="piano">Piano</button>
+      <button data-inst="drum">Drum</button>
+      <button data-inst="string">String</button>
+      <button id="btnPhrase" class="demo">Demo</button>
+    </div>
+
     <div id="toast" class="toast"></div>
 
     <div id="infoPanel" class="info-panel hidden">
@@ -30,6 +38,9 @@
       <p><b>3</b> Three fingers erase</p>
       <p>Curl your finger on a key, a string or the drum to play: straight = silent, curled = hard</p>
       <p>Bend your finger while drawing to place a dot</p>
+      <p>Or skip drawing: Add · Piano / Drum / String drops one on the screen</p>
+      <p>Any rough shape snaps to the nearest one. Everything is on the pentatonic scale, so no note sounds wrong</p>
+      <p>Demo plays a phrase - copy it back</p>
       <p class="muted">d dim · h outline · r record · l loop</p>
     </div>
 
@@ -69,6 +80,6 @@
     </div>
   </div>
 
-  <script type="module" src="app.js?v=13"></script>
+  <script type="module" src="app.js?v=14"></script>
 </body>
 </html>
