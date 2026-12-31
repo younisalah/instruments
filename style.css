@@ -1,59 +1,75 @@
-:root{
-  --bg:#05060c;
-  --ink:#eef2ff;
-  --muted:#8d97b8;
-  --cyan:#4ef0ff;
-  --magenta:#ff5bd1;
-  --amber:#ffb44e;
-  --line:rgba(255,255,255,.10);
-  --glass:rgba(12,16,32,.72);
+/* hands - greys only, same tokens as the work site */
+
+@font-face{
+  font-family:"Merriweather";
+  src:url("merriweather.woff2") format("woff2");
+  font-weight:300 900;
+  font-style:normal;
+  font-display:swap;
 }
 
-*{box-sizing:border-box}
+:root{
+  --font:"Merriweather",Georgia,"Times New Roman",serif;
+  --g50:#FAFAFA;  --g100:#F5F5F5; --g200:#EEEEEE; --g300:#E0E0E0;
+  --g400:#BDBDBD; --g500:#9E9E9E; --g600:#757575; --g700:#616161;
+  --g800:#424242; --g900:#212121;
+  --bg:var(--g900);
+  --ink:var(--g50);
+  --panel:rgba(33,33,33,.78);
+  --line:rgba(250,250,250,.14);
+  --ease:cubic-bezier(.22,.75,.2,1);
+}
+
+*,*::before,*::after{box-sizing:border-box}
 html,body{height:100%}
+
 body{
   margin:0;
   background:var(--bg);
   color:var(--ink);
-  font-family:"Segoe UI","Tahoma",system-ui,-apple-system,"Noto Naskh Arabic",sans-serif;
+  text-transform:uppercase;
+  font-family:var(--font);
+  font-size:16px;
+  line-height:1.6;
   overflow:hidden;
   -webkit-font-smoothing:antialiased;
+  -moz-osx-font-smoothing:grayscale;
 }
+
+button,input,select,textarea{font-family:var(--font);text-transform:inherit}
 
 #app{position:fixed;inset:0;overflow:hidden}
 
-/* فيديو الكاميرا هو خلفية الصفحة — باين بشكل طبيعي، مش متعتّم */
+/* the camera feed is the page background */
 #cam{
   position:absolute;inset:0;z-index:0;
   width:100%;height:100%;
   object-fit:cover;
   transform:scaleX(-1);
-  filter:saturate(1.04) contrast(1.03);
-  background:#05060c;
+  background:var(--bg);
 }
 #cam.hidden{display:none}
 
-/* تظليل خفيف جدًا فوق الكاميرا: حواف بس، عشان الكلام يتقرأ والفيديو يفضل واضح */
+/* just enough shade at the edges for the words to read */
 #app::after{
   content:"";
   position:absolute;inset:0;z-index:1;
   pointer-events:none;
   background:linear-gradient(180deg,
-    rgba(5,6,12,.62) 0%,
-    rgba(5,6,12,.16) 11%,
-    rgba(5,6,12,0) 26%,
-    rgba(5,6,12,0) 70%,
-    rgba(5,6,12,.42) 88%,
-    rgba(5,6,12,.78) 100%);
+    rgba(33,33,33,.66) 0%,
+    rgba(33,33,33,.14) 12%,
+    rgba(33,33,33,0) 28%,
+    rgba(33,33,33,0) 68%,
+    rgba(33,33,33,.46) 88%,
+    rgba(33,33,33,.82) 100%);
 }
-/* وضع التعتيم (مفتاح d) — لما نور الأوضة قوي والآلات مش باينة */
 body.dim #app::after{
-  background:radial-gradient(120% 95% at 50% 48%, rgba(5,6,12,.52), rgba(5,6,12,.80));
+  background:radial-gradient(120% 95% at 50% 48%, rgba(33,33,33,.55), rgba(33,33,33,.84));
 }
 
 #stage{position:absolute;inset:0;width:100%;height:100%;display:block;z-index:2}
 
-/* ---------- HUD ---------- */
+/* ---------------- hud ---------------- */
 #hud{
   position:absolute;top:0;left:0;right:0;
   display:flex;align-items:center;gap:10px;
@@ -63,153 +79,157 @@ body.dim #app::after{
 }
 .chip{
   display:inline-flex;align-items:center;gap:8px;
-  padding:7px 13px;
-  border-radius:999px;
-  background:var(--glass);
+  padding:8px 14px;
+  border-radius:99px;
+  background:var(--panel);
   border:1px solid var(--line);
-  backdrop-filter:blur(14px);
-  font-size:13.5px;
-  letter-spacing:.2px;
+  font-size:10.5px;
+  letter-spacing:.16em;
   white-space:nowrap;
+  color:var(--g200);
 }
-.chip.ghost{opacity:.78}
-.chip b{color:var(--cyan);font-variant-numeric:tabular-nums}
+.chip.ghost{color:var(--g400)}
+.chip b{color:var(--g50);font-variant-numeric:tabular-nums;font-weight:400}
 .chip .dot{
-  width:8px;height:8px;border-radius:50%;
-  background:var(--muted);
-  box-shadow:0 0 0 0 rgba(78,240,255,.6);
-  transition:background .2s;
+  width:6px;height:6px;border-radius:50%;
+  background:var(--g600);
+  transition:background .2s ease,box-shadow .2s ease;
 }
-.chip.draw .dot{background:var(--cyan);box-shadow:0 0 12px 2px rgba(78,240,255,.8)}
-.chip.move .dot{background:var(--amber);box-shadow:0 0 12px 2px rgba(255,180,78,.8)}
-.chip.del  .dot{background:var(--magenta);box-shadow:0 0 12px 2px rgba(255,91,209,.8)}
+.chip.draw .dot{background:var(--g50);box-shadow:0 0 10px 1px rgba(250,250,250,.75)}
+.chip.move .dot{background:var(--g300);box-shadow:0 0 10px 1px rgba(224,224,224,.6)}
+.chip.del  .dot{background:var(--g500);box-shadow:0 0 10px 1px rgba(158,158,158,.6)}
 .spacer{flex:1}
 
 #legend{
   position:absolute;bottom:0;left:0;right:0;
-  display:flex;flex-wrap:wrap;gap:6px 18px;
-  padding:12px 20px 14px;
-  font-size:12.5px;color:#c6cde6;
-  background:linear-gradient(0deg, rgba(5,6,12,.92), rgba(5,6,12,.55) 55%, transparent);
+  display:flex;flex-wrap:wrap;gap:6px 20px;
+  padding:12px 20px 16px;
+  font-size:10px;letter-spacing:.14em;
+  color:var(--g400);
+  background:linear-gradient(0deg, rgba(33,33,33,.94), rgba(33,33,33,.55) 55%, transparent);
   z-index:5;
   pointer-events:none;
 }
 #legend b{
   display:inline-flex;align-items:center;justify-content:center;
-  width:20px;height:20px;border-radius:6px;
-  background:rgba(78,240,255,.14);color:var(--cyan);
-  font-size:12px;margin-inline-end:4px;
+  width:18px;height:18px;border-radius:99px;
+  border:1px solid rgba(250,250,250,.32);
+  color:var(--g200);
+  font-size:9.5px;margin-inline-end:5px;
 }
-#legend .muted{color:#6f799a}
+#legend .muted{color:var(--g600)}
+#legend .k{
+  display:inline;width:auto;height:auto;border:0;border-radius:0;
+  color:var(--g300);margin:0;font-size:inherit;
+}
 
-/* ---------- toast ---------- */
+/* ---------------- toast ---------------- */
 .toast{
-  position:absolute;top:64px;left:50%;
-  transform:translate(-50%,-12px);
-  padding:9px 18px;border-radius:999px;
-  background:rgba(78,240,255,.14);
-  border:1px solid rgba(78,240,255,.35);
-  color:#dffbff;font-size:14px;
-  opacity:0;transition:opacity .22s, transform .22s;
+  position:absolute;top:66px;left:50%;
+  transform:translate(-50%,-10px);
+  padding:10px 20px;border-radius:99px;
+  background:rgba(33,33,33,.88);
+  border:1px solid rgba(250,250,250,.2);
+  color:var(--g50);font-size:11px;letter-spacing:.14em;
+  opacity:0;transition:opacity .22s ease,transform .22s var(--ease);
   pointer-events:none;z-index:8;
-  backdrop-filter:blur(10px);
 }
 .toast.show{opacity:1;transform:translate(-50%,0)}
 
-/* ---------- overlays: سودة تمامًا ---------- */
+/* ---------------- overlays ---------------- */
 .overlay{
   position:absolute;inset:0;
   display:flex;align-items:center;justify-content:center;
-  background:#000;
+  background:var(--bg);
   z-index:20;padding:24px;
 }
 .overlay.hidden{display:none}
 
-/* شاشة البداية */
 .intro-inner{
   display:flex;flex-direction:column;align-items:center;
-  gap:30px;text-align:center;
+  gap:34px;text-align:center;
 }
 .wordmark{
   margin:0;
-  font-size:clamp(30px,6vw,58px);
-  font-weight:200;
-  letter-spacing:.46em;
-  text-indent:.46em;
-  color:#fff;
+  font-size:clamp(28px,5.4vw,54px);
+  font-weight:400;
+  letter-spacing:.42em;
+  text-indent:.42em;
+  color:var(--g50);
   text-transform:uppercase;
 }
 .start-btn{
-  min-width:172px;
-  padding:15px 34px;
-  border-radius:999px;
-  border:1px solid rgba(255,255,255,.85);
+  min-width:176px;
+  padding:15px 36px;
+  border-radius:99px;
+  border:1px solid rgba(250,250,250,.85);
   background:transparent;
-  color:#fff;
-  font-size:14px;font-weight:500;
-  letter-spacing:.22em;text-transform:uppercase;
-  transition:background .18s, color .18s, transform .12s;
+  color:var(--g50);
+  font-size:11px;font-weight:400;
+  letter-spacing:.24em;text-transform:uppercase;
+  cursor:pointer;
+  transition:background .18s ease,color .18s ease,transform .12s ease;
 }
-.start-btn:hover{background:#fff;color:#000}
+.start-btn:hover{background:var(--g50);color:var(--g900)}
 .start-btn:active{transform:scale(.985)}
 .mouse-link{
-  margin-top:-14px;
+  margin-top:-18px;
   padding:4px 2px;
-  border:none;background:none;
-  color:#5c5c5c;
-  font-size:12px;font-weight:400;
-  letter-spacing:.06em;
-  text-decoration:none;
+  border:0;background:none;
+  color:var(--g600);
+  font-size:10px;letter-spacing:.14em;text-transform:uppercase;
+  cursor:pointer;
 }
-.mouse-link:hover{color:#9a9a9a}
+.mouse-link:hover{color:var(--g300)}
 .sound-hint{
   margin:0;
-  color:#3d3d3d;
-  font-size:11px;letter-spacing:.18em;text-transform:uppercase;
+  color:var(--g700);
+  font-size:9.5px;letter-spacing:.2em;text-transform:uppercase;
 }
 .intro-note{
-  max-width:420px;margin:6px 0 0;
-  color:#ff9db8;font-size:13px;line-height:1.7;
-  direction:rtl;
+  max-width:430px;margin:4px 0 0;
+  color:var(--g300);font-size:11px;line-height:1.9;letter-spacing:.06em;
 }
 .intro-note:empty{display:none}
 
-/* شاشة التحميل */
-.loader-inner{display:flex;flex-direction:column;align-items:center;gap:16px}
-#loaderText{margin:0;color:#8a8a8a;font-size:13px;letter-spacing:.16em;text-transform:uppercase}
-
+.loader-inner{display:flex;flex-direction:column;align-items:center;gap:18px}
+#loaderText{margin:0;color:var(--g500);font-size:10px;letter-spacing:.2em;text-transform:uppercase}
 .spinner{
-  width:34px;height:34px;margin:0 auto 14px;
+  width:30px;height:30px;
   border-radius:50%;
-  border:3px solid rgba(78,240,255,.18);
-  border-top-color:var(--cyan);
+  border:2px solid rgba(250,250,250,.16);
+  border-top-color:var(--g50);
   animation:spin .9s linear infinite;
 }
 @keyframes spin{to{transform:rotate(360deg)}}
 
-/* ---------- demo bar ---------- */
+/* ---------------- mouse bar ---------------- */
 .demobar{
-  position:absolute;bottom:52px;left:50%;transform:translateX(-50%);
-  direction:ltr;
+  position:absolute;bottom:56px;left:50%;transform:translateX(-50%);
   display:flex;align-items:center;gap:8px;
-  padding:9px 12px;border-radius:14px;
-  background:var(--glass);border:1px solid var(--line);
-  backdrop-filter:blur(14px);
-  z-index:9;font-size:12.5px;color:#aab3d0;
+  padding:10px 14px;border-radius:16px;
+  background:var(--panel);border:1px solid var(--line);
+  z-index:9;font-size:10px;letter-spacing:.12em;color:var(--g400);
 }
 .demobar.hidden{display:none}
 .demobar .tag{
-  padding:4px 9px;border-radius:8px;
-  background:rgba(255,180,78,.16);color:var(--amber);font-weight:700;
+  padding:5px 10px;border-radius:99px;
+  border:1px solid rgba(250,250,250,.28);
+  color:var(--g100);font-weight:400;letter-spacing:.14em;
 }
 .demobar button{
-  padding:7px 12px;font-size:13px;border-radius:9px;
-  background:rgba(255,255,255,.07);color:#dfe5f7;border-color:rgba(255,255,255,.12);
+  padding:8px 14px;font-size:10px;letter-spacing:.14em;
+  border-radius:99px;
+  background:rgba(250,250,250,.06);
+  color:var(--g200);
+  border:1px solid rgba(250,250,250,.12);
+  cursor:pointer;
+  transition:background .18s ease,color .18s ease;
 }
-.demobar .muted{color:#6f799a;font-size:11.5px}
+.demobar button:hover{background:rgba(250,250,250,.14);color:var(--g50)}
+.demobar .muted{color:var(--g600);font-size:9px}
 
-/* ---------- موبايل ---------- */
-@media (max-width: 620px){
+@media (max-width:620px){
   .demobar{
     bottom:auto;top:62px;
     flex-wrap:wrap;justify-content:center;
@@ -217,7 +237,7 @@ body.dim #app::after{
     gap:6px;padding:8px 10px;
   }
   .demobar .muted{display:none}
-  #legend{font-size:11px;gap:4px 10px;padding:9px 12px 11px}
+  #legend{font-size:9px;gap:4px 12px;padding:9px 12px 12px}
   #legend .muted{display:none}
-  .chip{font-size:12px;padding:6px 10px}
+  .chip{font-size:9.5px;padding:7px 11px}
 }
