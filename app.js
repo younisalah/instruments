@@ -32,9 +32,11 @@ const HAND_LINKS = [
   [0, 17],
 ];
 
-const GUITAR_NOTES = [52, 57, 62, 67, 71, 76]; // E3 A3 D4 G4 B4 E5
-const WHITE_NOTES = [60, 62, 64, 65, 67, 69, 71, 72]; // C4..C5
-const BLACK_NOTES = [61, 63, 66, 68, 70]; // C# D# F# G# A#
+// Everything is on the pentatonic scale (C D E G A): any key, any string, any
+// hit lands on a note that sounds right, so nothing can sound wrong.
+const GUITAR_NOTES = [48, 50, 52, 55, 57, 60]; // C3 D3 E3 G3 A3 C4
+const WHITE_NOTES = [60, 62, 64, 67, 69, 72, 74, 76, 79, 81]; // C4 D4 E4 G4 A4 C5 D5 E5 G5 A5
+const BLACK_NOTES = [];
 
 const S = {
   phase: 'intro',        // intro | loading | live | failed
@@ -68,6 +70,8 @@ const S = {
   bendSmooth: 0,
   demoBend: 0,           // mouse mode has no joints: pointer down = pressing
   dots: [],              // deliberate dots: made by bending the finger while drawing
+  guide: null,           // the faint shape to follow the first time
+  phrase: null,          // the demo phrase, note by note
   audioData: null,       // live analyser reading (rms, peak, spectrum)
   level: 0,              // 0..1 loudness, smoothed, drives the scope and the disc
   lastDetect: 0,
@@ -159,6 +163,7 @@ function layoutPiano(inst) {
       midi: WHITE_NOTES[i], black: false,
     });
   }
+  if (!BLACK_NOTES.length) { inst.currentKey = null; return; }
   const bw = kw * 0.62, bh = inst.h * 0.60;
   const spots = [1, 2, 4, 5, 6];
   spots.forEach((idx, k) => {
@@ -297,6 +302,7 @@ function createFromStroke(points) {
     toast('Shape not clear - draw a square, a triangle or a line');
     return null;
   }
+  if (res.snapped) toast('Snapped to ' + (res.type === 'swipe' ? 'line' : res.type), 1200);
   let inst = null;
   if (res.type === 'square') {
     inst = addPiano(res.bbox);
@@ -308,7 +314,7 @@ function createFromStroke(points) {
     inst = addGuitar(res.start, res.end);
     toast('String ready');
   }
-  if (inst) inst.fromShape = res.type;
+  if (inst) { inst.fromShape = res.type; S.guide = null; }
   updateHud(true);
   return inst;
 }
@@ -1028,6 +1034,7 @@ function draw(now) {
   if (S.mode === 1) drawStroke();
   drawDots();
   drawContacts(now);
+  drawGuide(now);
   drawHand(now);
   drawScope(now);
   drawCorner(now);
@@ -1142,7 +1149,8 @@ async function startCamera() {
   starting = false;
   ui.loader.classList.add('hidden');
   S.phase = 'live';
-  toast('Raise one finger and draw a square, a triangle or a line', 2600);
+  if (!S.instruments.length) setGuide('square');
+  toast('Follow the line with one finger, or add an instrument above', 3000);
 }
 
 function showError(msg) {
@@ -1210,6 +1218,12 @@ window.addEventListener('keydown', (e) => {
     toast(on ? 'Background dimmed' : 'Background normal', 1100);
   }
 });
+
+for (const b of document.querySelectorAll('#picker [data-inst]')) {
+  b.addEventListener('click', () => addInstrument(b.dataset.inst));
+}
+const phraseBtn = $('btnPhrase');
+if (phraseBtn) phraseBtn.addEventListener('click', playPhrase);
 
 if (ui.infoBtn && ui.infoPanel) {
   ui.infoBtn.addEventListener('click', () => {
@@ -1303,6 +1317,96 @@ function synthHand(nx, ny, bend = 0) {
     lm[b + 3] = add({ x: mcp.x + 0.14 * L, y: mcp.y + 0.9 * k * L });
   });
   return lm;
+}
+
+// ---------------------------------------------------------------- picker, guide, demo phrase
+// The drawing is optional: an instrument can be dropped on the screen directly.
+function addInstrument(kind) {
+  const n = S.instruments.length;
+  const off = (n % 3) * 44;
+  let inst = null;
+  if (kind === 'piano') {
+    inst = addPiano({ x: view.w * 0.5 - 280 + off, y: view.h * 0.26 + off, w: Math.min(560, view.w * 0.7), h: 220 });
+    toast('Piano added', 1200);
+  } else if (kind === 'drum') {
+    const cx = view.w * 0.27 + off, cy = view.h * 0.5 + off;
+    inst = addDrumFromTriangle([
+      { x: cx, y: cy - 150 },
+      { x: cx + 132, y: cy + 78 },
+      { x: cx - 132, y: cy + 78 },
+    ]);
+    toast('Drum added', 1200);
+  } else {
+    inst = addGuitar({ x: view.w * 0.2, y: view.h * 0.72 + off }, { x: view.w * 0.8, y: view.h * 0.62 + off });
+    toast('String added', 1200);
+  }
+  S.guide = null;
+  updateHud(true);
+  return inst;
+}
+
+// the faint shape to trace the first time
+function setGuide(type) {
+  const cx = view.w * 0.5, cy = view.h * 0.42;
+  const s = Math.min(view.w, view.h) * 0.3;
+  let pts = [];
+  if (type === 'square') {
+    const c = [[-1, -1], [1, -1], [1, 1], [-1, 1], [-1, -1]];
+    pts = c.map(([x, y]) => ({ x: cx + (x * s) / 2, y: cy + (y * s) / 2 }));
+  } else if (type === 'triangle') {
+    pts = [0, 1, 2, 0].map((i) => {
+      const a = -Math.PI / 2 + (i * Math.PI * 2) / 3;
+      return { x: cx + Math.cos(a) * s * 0.62, y: cy + Math.sin(a) * s * 0.62 };
+    });
+  } else {
+    pts = [{ x: cx - s * 0.9, y: cy }, { x: cx + s * 0.9, y: cy }];
+  }
+  S.guide = { type, pts };
+}
+
+function drawGuide(now) {
+  if (!S.guide) return;
+  const pts = S.guide.pts;
+  const pulse = 0.35 + 0.25 * Math.sin(now / 420);
+  ctx.save();
+  ctx.setLineDash([10, 9]);
+  ctx.lineDashOffset = -(now / 55) % 19;
+  ctx.strokeStyle = `rgba(250,250,250,${pulse})`;
+  ctx.lineWidth = 2;
+  ctx.lineJoin = 'miter';
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  // a marker where the finger should start
+  ctx.fillStyle = `rgba(250,250,250,${0.4 + pulse * 0.4})`;
+  ctx.beginPath();
+  ctx.arc(pts[0].x, pts[0].y, 5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.font = '400 11px "Merriweather",Georgia,serif';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = `rgba(224,224,224,${0.5 + pulse * 0.3})`;
+  ctx.fillText('FOLLOW THIS LINE', view.w / 2, pts[0].y - 26);
+  ctx.restore();
+}
+
+// the demo phrase: play it, then he copies it
+let phraseBusy = false;
+async function playPhrase() {
+  if (phraseBusy) return;
+  phraseBusy = true;
+  const notes = [60, 62, 64, 67, 69, 67, 64, 62];
+  if (!audio.ctx) await audio.start();
+  const piano = S.instruments.find((i) => i.type === 'piano');
+  for (const midi of notes) {
+    audio.playPiano(midi, 0.85);
+    S.lastSound = { type: 'piano', midi, vel: 0.85, phrase: true, t: performance.now() };
+    if (piano) piano.pressed.set(midi, { t: performance.now(), v: 0.85 });
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  phraseBusy = false;
+  toast('Now you play it', 2000);
 }
 
 // ---------------------------------------------------------------- deck: record, loop, scope
@@ -1697,4 +1801,9 @@ window.__stage = {
   record(on) { if (!!on !== deck.rec) toggleRecord(); return deck.rec; },
   loop(on) { if (!!on !== deck.loop) toggleLoop(); return deck.loop; },
   playNote(midi = 60, vel = 0.8) { audio.playPiano(midi, vel); return true; },
+  add(kind) { return addInstrument(kind); },
+  phrase() { playPhrase(); return true; },
+  guide() { return S.guide ? S.guide.type : null; },
+  showGuide(type = 'square') { setGuide(type); return S.guide ? S.guide.type : null; },
+  notes() { return { white: WHITE_NOTES.slice(), guitar: GUITAR_NOTES.slice() }; },
 };
