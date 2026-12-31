@@ -255,6 +255,8 @@ export class AudioEngine {
 
   // ---------------- what the sound is doing right now ----------------
   // Real analyser data: RMS + peak from the waveform, spectrum from the FFT.
+  // When the microphone is open its signal is mixed in, so the scope and the
+  // corner disc follow the voice as well as the instruments.
   levels() {
     if (!this.analyser) return { rms: 0, peak: 0, spectrum: null };
     if (!this._td) {
@@ -270,8 +272,83 @@ export class AudioEngine {
       const a = Math.abs(v);
       if (a > peak) peak = a;
     }
-    return { rms: Math.sqrt(sum / this._td.length), peak, spectrum: this._fd };
+    let rms = Math.sqrt(sum / this._td.length);
+    let spectrum = this._fd;
+    const m = this.micAnalyser;
+    if (m) {
+      if (!this._mtd) {
+        this._mtd = new Float32Array(m.fftSize);
+        this._mfd = new Uint8Array(m.frequencyBinCount);
+      }
+      m.getFloatTimeDomainData(this._mtd);
+      m.getByteFrequencyData(this._mfd);
+      let ms = 0, mp = 0;
+      for (let i = 0; i < this._mtd.length; i++) {
+        const v = this._mtd[i];
+        ms += v * v;
+        const a = Math.abs(v);
+        if (a > mp) mp = a;
+      }
+      rms = Math.max(rms, Math.sqrt(ms / this._mtd.length));
+      peak = Math.max(peak, mp);
+      if (this._mfd.length === spectrum.length) {
+        for (let i = 0; i < spectrum.length; i++) {
+          if (this._mfd[i] > spectrum[i]) spectrum[i] = this._mfd[i];
+        }
+      }
+    }
+    return { rms, peak, spectrum };
   }
+
+  // ---------------- microphone (goes into the recording, never to the speakers) ----------------
+  async startMic() {
+    if (this.micGain) return true;
+    if (!this.ctx) await this.start();
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) return false;
+    try {
+      this.micStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        video: false,
+      });
+    } catch (e) {
+      this.micError = String(e && e.message || e);
+      return false;
+    }
+    const ctx = this.ctx;
+    const src = ctx.createMediaStreamSource(this.micStream);
+    const g = ctx.createGain();
+    g.gain.value = 1.2;
+    const an = ctx.createAnalyser();
+    an.fftSize = 2048;
+    const mute = ctx.createGain();
+    mute.gain.value = 0;            // analysed and recorded, never played back
+    src.connect(g);
+    g.connect(an);
+    an.connect(mute);
+    mute.connect(ctx.destination);
+    if (this.recTap) g.connect(this.recTap);
+    this.micSrc = src;
+    this.micGain = g;
+    this.micAnalyser = an;
+    this.micMute = mute;
+    return true;
+  }
+
+  stopMic() {
+    if (this.micStream) {
+      for (const t of this.micStream.getTracks()) { try { t.stop(); } catch (e) {} }
+      this.micStream = null;
+    }
+    for (const n of [this.micSrc, this.micGain, this.micAnalyser, this.micMute]) {
+      if (n) { try { n.disconnect(); } catch (e) {} }
+    }
+    this.micSrc = null;
+    this.micGain = null;
+    this.micAnalyser = null;
+    this.micMute = null;
+  }
+
+  micOn() { return !!this.micGain; }
 
   // ---------------- recording (real samples -> wav) ----------------
   startRecorder() {
@@ -297,6 +374,7 @@ export class AudioEngine {
     this.recMute = mute;
     this.rec = node;
     this.recording = true;
+    if (this.micGain) { try { this.micGain.connect(this.recTap); } catch (e) {} }
     return true;
   }
 
