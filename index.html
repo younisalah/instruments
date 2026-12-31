@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>آلات في الهوا</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Ctext y=%2750%27 font-size=%2750%27%3E%F0%9F%8E%B9%3C/text%3E%3C/svg%3E" />
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="app">
+    <video id="cam" playsinline muted autoplay></video>
+    <canvas id="stage"></canvas>
+
+    <!-- شريط فوق -->
+    <header id="hud">
+      <div class="chip" id="modeChip"><span class="dot"></span><span id="modeText">مستني الإيد…</span></div>
+      <div class="chip ghost" id="countChip">الآلات: <b id="countNum">0</b></div>
+      <div class="spacer"></div>
+      <div class="chip ghost" id="fpsChip">—</div>
+    </header>
+
+    <div id="toast" class="toast"></div>
+
+    <footer id="legend">
+      <span><b>١</b> ارسم: مربع = بيانو، دايرة = طبلة، خط = وتر جيتار</span>
+      <span><b>٢</b> حرّك الآلة</span>
+      <span><b>٣</b> امسح الآلة</span>
+      <span class="muted">المفاتيح والأوتار بتشتغل لما تلمسها · <b class="k">d</b> تعتيم الخلفية · <b class="k">h</b> إخفاء الهيكل</span>
+    </footer>
+
+    <!-- شاشة البداية -->
+    <div id="intro" class="overlay">
+      <div class="panel">
+        <h1>آلات في الهوا</h1>
+        <p class="sub">افتح الكاميرا — فيديو الكاميرا بيبقى خلفية الصفحة وانت باين فيه، وارسم الشكل بإيدك في الهوا، والشكل يبقى آلة بتطلع فوق الفيديو.</p>
+        <ul class="rules">
+          <li><span class="ic">▭</span> <div><b>مربع</b> ← بيانو، والمفاتيح تبان على الشاشة</div></li>
+          <li><span class="ic">◯</span> <div><b>دايرة</b> ← طبلة</div></li>
+          <li><span class="ic">／</span> <div><b>خط / swipe</b> ← وتر جيتار</div></li>
+          <li><span class="ic">☝</span> <div><b>صباع واحد</b> ترسم &nbsp;·&nbsp; <b>اتنين</b> تحرّك &nbsp;·&nbsp; <b>تلاتة</b> تمسح</div></li>
+        </ul>
+        <div class="actions">
+          <button id="btnStart" class="primary">ابدأ بالكاميرا</button>
+          <button id="btnDemo" class="secondary">وضع التجربة (من غير كاميرا)</button>
+        </div>
+        <p class="fine" id="introNote">الكاميرا بتشتغل على جهازك بس، مفيش حاجة بتترفع على النت. فيديو الكاميرا بيبان كخلفية، والآلات بتترسم فوقه.</p>
+      </div>
+    </div>
+
+    <!-- شريط وضع التجربة -->
+    <div id="demoBar" class="demobar hidden">
+      <span class="tag">وضع التجربة</span>
+      <button data-shape="square">مربع</button>
+      <button data-shape="circle">دايرة</button>
+      <button data-shape="swipe">خط</button>
+      <span class="muted">حرّك الماوس = إيدك · 1 / 2 / 3 = عدد الصوابع · Esc خروج</span>
+    </div>
+
+    <div id="loader" class="overlay hidden">
+      <div class="panel small">
+        <div class="spinner"></div>
+        <p id="loaderText">بجهّز تتبع الإيد…</p>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
