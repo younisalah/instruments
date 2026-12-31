@@ -1,0 +1,272 @@
+// الأصوات كلها Web Audio API — مفيش أي ملف صوت خارجي.
+
+const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+
+export function midiToFreq(m) {
+  return 440 * Math.pow(2, (m - 69) / 12);
+}
+export function noteName(m) {
+  return NAMES[((m % 12) + 12) % 12] + (Math.floor(m / 12) - 1);
+}
+
+export class AudioEngine {
+  constructor() {
+    this.ctx = null;
+    this.master = null;
+    this.analyser = null;
+    this.ksCache = new Map();
+    this.noise = null;
+  }
+
+  async start() {
+    if (this.ctx) {
+      if (this.ctx.state !== 'running') { try { await this.ctx.resume(); } catch (e) {} }
+      return this.ctx;
+    }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    const ctx = new AC({ latencyHint: 'interactive' });
+
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -16;
+    comp.knee.value = 22;
+    comp.ratio.value = 5;
+    comp.attack.value = 0.004;
+    comp.release.value = 0.22;
+
+    const master = ctx.createGain();
+    master.gain.value = 0.8;
+
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 2048;
+
+    master.connect(comp);
+    comp.connect(analyser);
+    analyser.connect(ctx.destination);
+
+    this.ctx = ctx;
+    this.master = master;
+    this.analyser = analyser;
+    if (ctx.state !== 'running') { try { await ctx.resume(); } catch (e) {} }
+    return ctx;
+  }
+
+  peak() {
+    if (!this.analyser) return 0;
+    const buf = new Float32Array(this.analyser.fftSize);
+    this.analyser.getFloatTimeDomainData(buf);
+    let p = 0;
+    for (let i = 0; i < buf.length; i++) {
+      const v = Math.abs(buf[i]);
+      if (v > p) p = v;
+    }
+    return p;
+  }
+
+  noiseBuffer(ctx) {
+    if (this.noise && this.noise.sampleRate === ctx.sampleRate) return this.noise;
+    const len = Math.floor(ctx.sampleRate * 1.2);
+    const b = ctx.createBuffer(1, len, ctx.sampleRate);
+    const d = b.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    this.noise = b;
+    return b;
+  }
+
+  // ---------------- بيانو ----------------
+  synthPiano(ctx, out, midi, vel = 1, when = 0) {
+    const f = midiToFreq(midi);
+    const t = when;
+    const g = ctx.createGain();
+    g.gain.value = 0;
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = Math.min(11000, f * 9);
+    lp.Q.value = 0.3;
+
+    const parts = [
+      [1, 1.0, 'triangle', 0],
+      [2, 0.34, 'sine', 0.6],
+      [3, 0.13, 'sine', 1.1],
+      [4.02, 0.06, 'sine', 1.7],
+    ];
+    for (const [mult, amp, type, detune] of parts) {
+      const o = ctx.createOscillator();
+      o.type = type;
+      o.frequency.value = f * mult;
+      o.detune.value = detune;
+      const og = ctx.createGain();
+      og.gain.value = amp;
+      o.connect(og);
+      og.connect(lp);
+      o.start(t);
+      o.stop(t + 2.4);
+    }
+    lp.connect(g);
+    g.connect(out);
+
+    const peak = 0.30 * vel;
+    g.gain.setValueAtTime(0, t);
+    g.gain.linearRampToValueAtTime(peak, t + 0.008);
+    g.gain.exponentialRampToValueAtTime(peak * 0.42, t + 0.16);
+    g.gain.exponentialRampToValueAtTime(0.0006, t + 1.9);
+  }
+
+  playPiano(midi, vel = 1) {
+    if (!this.ctx) return;
+    this.synthPiano(this.ctx, this.master, midi, vel, this.ctx.currentTime + 0.002);
+  }
+
+  // ---------------- جيتار (Karplus–Strong) ----------------
+  ksBuffer(ctx, midi) {
+    const key = ctx.sampleRate + ':' + midi;
+    if (this.ksCache.has(key)) return this.ksCache.get(key);
+    const sr = ctx.sampleRate;
+    const f = midiToFreq(midi);
+    const N = Math.max(2, Math.round(sr / f));
+    const dur = 3.2;
+    const len = Math.floor(sr * dur);
+    const buf = ctx.createBuffer(1, len, sr);
+    const d = buf.getChannelData(0);
+
+    // إثارة: نويز مفلتر شوية
+    const ex = new Float32Array(N);
+    let prev = 0;
+    for (let i = 0; i < N; i++) {
+      const n = Math.random() * 2 - 1;
+      prev = 0.55 * prev + 0.45 * n;
+      ex[i] = prev;
+    }
+    const decay = 0.99972;
+    for (let i = 0; i < len; i++) {
+      if (i < N) d[i] = ex[i];
+      else {
+        const a = d[i - N];
+        const b = i - N - 1 >= 0 ? d[i - N - 1] : 0;
+        d[i] = 0.5 * (a + b) * decay;
+      }
+    }
+    // تلاشي ناعم في الآخر
+    const fade = Math.floor(sr * 0.25);
+    for (let i = 0; i < fade; i++) {
+      d[len - 1 - i] *= i / fade;
+    }
+    this.ksCache.set(key, buf);
+    return buf;
+  }
+
+  synthGuitar(ctx, out, midi, vel = 1, when = 0) {
+    const src = ctx.createBufferSource();
+    src.buffer = this.ksBuffer(ctx, midi);
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'peaking';
+    bp.frequency.value = 2400;
+    bp.gain.value = 3;
+    bp.Q.value = 0.8;
+    const hp = ctx.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.value = 70;
+    const g = ctx.createGain();
+    g.gain.value = 0.55 * vel;
+    src.connect(hp);
+    hp.connect(bp);
+    bp.connect(g);
+    g.connect(out);
+    src.start(when);
+  }
+
+  playGuitar(midi, vel = 1) {
+    if (!this.ctx) return;
+    this.synthGuitar(this.ctx, this.master, midi, vel, this.ctx.currentTime + 0.002);
+  }
+
+  // ---------------- طبلة ----------------
+  synthDrum(ctx, out, kind = 'doum', vel = 1, when = 0) {
+    const t = when;
+    const g = ctx.createGain();
+    g.connect(out);
+
+    if (kind === 'doum') {
+      const o = ctx.createOscillator();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(190, t);
+      o.frequency.exponentialRampToValueAtTime(52, t + 0.13);
+      const og = ctx.createGain();
+      og.gain.setValueAtTime(0.0001, t);
+      og.gain.linearRampToValueAtTime(0.75 * vel, t + 0.006);
+      og.gain.exponentialRampToValueAtTime(0.0006, t + 0.42);
+      o.connect(og);
+      og.connect(g);
+      o.start(t);
+      o.stop(t + 0.5);
+
+      const n = ctx.createBufferSource();
+      n.buffer = this.noiseBuffer(ctx);
+      const nf = ctx.createBiquadFilter();
+      nf.type = 'lowpass';
+      nf.frequency.value = 900;
+      const ng = ctx.createGain();
+      ng.gain.setValueAtTime(0.22 * vel, t);
+      ng.gain.exponentialRampToValueAtTime(0.0005, t + 0.06);
+      n.connect(nf); nf.connect(ng); ng.connect(g);
+      n.start(t); n.stop(t + 0.1);
+    } else {
+      // tak: حافة الطبلة
+      const n = ctx.createBufferSource();
+      n.buffer = this.noiseBuffer(ctx);
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = 2100;
+      bp.Q.value = 1.1;
+      const ng = ctx.createGain();
+      ng.gain.setValueAtTime(0.0001, t);
+      ng.gain.linearRampToValueAtTime(0.42 * vel, t + 0.003);
+      ng.gain.exponentialRampToValueAtTime(0.0005, t + 0.16);
+      n.connect(bp); bp.connect(ng); ng.connect(g);
+      n.start(t); n.stop(t + 0.2);
+
+      const o = ctx.createOscillator();
+      o.type = 'triangle';
+      o.frequency.setValueAtTime(420, t);
+      o.frequency.exponentialRampToValueAtTime(240, t + 0.09);
+      const og = ctx.createGain();
+      og.gain.setValueAtTime(0.0001, t);
+      og.gain.linearRampToValueAtTime(0.18 * vel, t + 0.004);
+      og.gain.exponentialRampToValueAtTime(0.0004, t + 0.12);
+      o.connect(og); og.connect(g);
+      o.start(t); o.stop(t + 0.16);
+    }
+  }
+
+  playDrum(kind = 'doum', vel = 1) {
+    if (!this.ctx) return;
+    this.synthDrum(this.ctx, this.master, kind, vel, this.ctx.currentTime + 0.002);
+  }
+
+  // ------------- فحص الصوت من غير سمّاعات (للتجربة) -------------
+  async offlineCheck() {
+    const sr = 44100;
+    const out = {};
+    const jobs = [
+      ['piano', (ctx, g) => this.synthPiano(ctx, g, 60, 1, 0.01)],
+      ['guitar', (ctx, g) => this.synthGuitar(ctx, g, 55, 1, 0.01)],
+      ['drum', (ctx, g) => this.synthDrum(ctx, g, 'doum', 1, 0.01)],
+      ['tak', (ctx, g) => this.synthDrum(ctx, g, 'tak', 1, 0.01)],
+    ];
+    for (const [name, fn] of jobs) {
+      const ctx = new OfflineAudioContext(1, Math.floor(sr * 1.5), sr);
+      const g = ctx.createGain();
+      g.connect(ctx.destination);
+      fn(ctx, g);
+      const buf = await ctx.startRendering();
+      const d = buf.getChannelData(0);
+      let sum = 0, peak = 0;
+      for (let i = 0; i < d.length; i++) {
+        sum += d[i] * d[i];
+        const a = Math.abs(d[i]);
+        if (a > peak) peak = a;
+      }
+      out[name] = { rms: +Math.sqrt(sum / d.length).toFixed(5), peak: +peak.toFixed(4) };
+    }
+    return out;
+  }
+}
