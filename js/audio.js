@@ -2,6 +2,8 @@
 
 const NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
 
+function clamp01(v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+
 export function midiToFreq(m) {
   return 440 * Math.pow(2, (m - 69) / 12);
 }
@@ -80,8 +82,9 @@ export class AudioEngine {
     g.gain.value = 0;
     const lp = ctx.createBiquadFilter();
     lp.type = 'lowpass';
-    lp.frequency.value = Math.min(11000, f * 9);
-    lp.Q.value = 0.3;
+    // الضربة الجامدة أحدّ (توافقيات أعلى)، الخفيفة أدفأ
+    lp.frequency.value = Math.min(12000, f * (3.2 + 8.4 * clamp01(vel)));
+    lp.Q.value = 0.3 + 0.5 * clamp01(vel);
 
     const parts = [
       [1, 1.0, 'triangle', 0],
@@ -104,10 +107,12 @@ export class AudioEngine {
     lp.connect(g);
     g.connect(out);
 
-    const peak = 0.30 * vel;
+    const v = clamp01(vel);
+    const peak = 0.34 * Math.pow(v, 1.35);
+    const atk = 0.016 - 0.011 * v;
     g.gain.setValueAtTime(0, t);
-    g.gain.linearRampToValueAtTime(peak, t + 0.008);
-    g.gain.exponentialRampToValueAtTime(peak * 0.42, t + 0.16);
+    g.gain.linearRampToValueAtTime(peak, t + atk);
+    g.gain.exponentialRampToValueAtTime(peak * (0.36 + 0.1 * v), t + 0.16);
     g.gain.exponentialRampToValueAtTime(0.0006, t + 1.9);
   }
 
@@ -154,29 +159,35 @@ export class AudioEngine {
     return buf;
   }
 
-  synthGuitar(ctx, out, midi, vel = 1, when = 0) {
+  // brightness: 1 = الضربة عند الطرف (أحدّ/أنشف)، 0 = في نص الوتر (أدفأ/أملى)
+  synthGuitar(ctx, out, midi, vel = 1, when = 0, warmth = 0.5) {
+    const w = clamp01(warmth);   // 1 = عند الطرف
     const src = ctx.createBufferSource();
     src.buffer = this.ksBuffer(ctx, midi);
     const bp = ctx.createBiquadFilter();
     bp.type = 'peaking';
     bp.frequency.value = 2400;
-    bp.gain.value = 3;
+    bp.gain.value = 1.5 + 4.5 * (1 - w);
     bp.Q.value = 0.8;
     const hp = ctx.createBiquadFilter();
     hp.type = 'highpass';
-    hp.frequency.value = 70;
+    hp.frequency.value = 60 + 230 * w;
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 13000 - 4200 * w;
     const g = ctx.createGain();
-    g.gain.value = 0.55 * vel;
+    g.gain.value = 0.55 * Math.pow(clamp01(vel), 1.25);
     src.connect(hp);
     hp.connect(bp);
-    bp.connect(g);
+    bp.connect(lp);
+    lp.connect(g);
     g.connect(out);
     src.start(when);
   }
 
-  playGuitar(midi, vel = 1) {
+  playGuitar(midi, vel = 1, brightness = 0.5) {
     if (!this.ctx) return;
-    this.synthGuitar(this.ctx, this.master, midi, vel, this.ctx.currentTime + 0.002);
+    this.synthGuitar(this.ctx, this.master, midi, vel, this.ctx.currentTime + 0.002, brightness);
   }
 
   // ---------------- طبلة ----------------
@@ -203,9 +214,9 @@ export class AudioEngine {
       n.buffer = this.noiseBuffer(ctx);
       const nf = ctx.createBiquadFilter();
       nf.type = 'lowpass';
-      nf.frequency.value = 900;
+      nf.frequency.value = 700 + 900 * clamp01(vel);
       const ng = ctx.createGain();
-      ng.gain.setValueAtTime(0.22 * vel, t);
+      ng.gain.setValueAtTime(0.22 * Math.pow(clamp01(vel), 1.3), t);
       ng.gain.exponentialRampToValueAtTime(0.0005, t + 0.06);
       n.connect(nf); nf.connect(ng); ng.connect(g);
       n.start(t); n.stop(t + 0.1);
@@ -215,11 +226,11 @@ export class AudioEngine {
       n.buffer = this.noiseBuffer(ctx);
       const bp = ctx.createBiquadFilter();
       bp.type = 'bandpass';
-      bp.frequency.value = 2100;
+      bp.frequency.value = 1750 + 950 * clamp01(vel);
       bp.Q.value = 1.1;
       const ng = ctx.createGain();
       ng.gain.setValueAtTime(0.0001, t);
-      ng.gain.linearRampToValueAtTime(0.42 * vel, t + 0.003);
+      ng.gain.linearRampToValueAtTime(0.42 * Math.pow(clamp01(vel), 1.3), t + 0.003);
       ng.gain.exponentialRampToValueAtTime(0.0005, t + 0.16);
       n.connect(bp); bp.connect(ng); ng.connect(g);
       n.start(t); n.stop(t + 0.2);
@@ -247,25 +258,36 @@ export class AudioEngine {
     const sr = 44100;
     const out = {};
     const jobs = [
-      ['piano', (ctx, g) => this.synthPiano(ctx, g, 60, 1, 0.01)],
-      ['guitar', (ctx, g) => this.synthGuitar(ctx, g, 55, 1, 0.01)],
-      ['drum', (ctx, g) => this.synthDrum(ctx, g, 'doum', 1, 0.01)],
-      ['tak', (ctx, g) => this.synthDrum(ctx, g, 'tak', 1, 0.01)],
+      ['piano_soft', (ctx, g) => this.synthPiano(ctx, g, 60, 0.3, 0.01)],
+      ['piano_hard', (ctx, g) => this.synthPiano(ctx, g, 60, 1.0, 0.01)],
+      ['guitar_soft', (ctx, g) => this.synthGuitar(ctx, g, 55, 0.3, 0.01, 0.5)],
+      ['guitar_hard', (ctx, g) => this.synthGuitar(ctx, g, 55, 1.0, 0.01, 0.5)],
+      ['guitar_mid', (ctx, g) => this.synthGuitar(ctx, g, 55, 1.0, 0.01, 0.0)],
+      ['guitar_edge', (ctx, g) => this.synthGuitar(ctx, g, 55, 1.0, 0.01, 1.0)],
+      ['drum_center_soft', (ctx, g) => this.synthDrum(ctx, g, 'doum', 0.3, 0.01)],
+      ['drum_center_hard', (ctx, g) => this.synthDrum(ctx, g, 'doum', 1.0, 0.01)],
+      ['drum_edge_soft', (ctx, g) => this.synthDrum(ctx, g, 'tak', 0.3, 0.01)],
+      ['drum_edge_hard', (ctx, g) => this.synthDrum(ctx, g, 'tak', 1.0, 0.01)],
     ];
     for (const [name, fn] of jobs) {
-      const ctx = new OfflineAudioContext(1, Math.floor(sr * 1.5), sr);
+      const ctx = new OfflineAudioContext(1, Math.floor(sr * 1.2), sr);
       const g = ctx.createGain();
       g.connect(ctx.destination);
       fn(ctx, g);
       const buf = await ctx.startRendering();
       const d = buf.getChannelData(0);
-      let sum = 0, peak = 0;
+      let sum = 0, peak = 0, zc = 0;
       for (let i = 0; i < d.length; i++) {
         sum += d[i] * d[i];
         const a = Math.abs(d[i]);
         if (a > peak) peak = a;
+        if (i && ((d[i] >= 0) !== (d[i - 1] >= 0))) zc++;
       }
-      out[name] = { rms: +Math.sqrt(sum / d.length).toFixed(5), peak: +peak.toFixed(4) };
+      out[name] = {
+        rms: +Math.sqrt(sum / d.length).toFixed(5),
+        peak: +peak.toFixed(4),
+        zcr: +(zc / (d.length / sr)).toFixed(0),
+      };
     }
     return out;
   }

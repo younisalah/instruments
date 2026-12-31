@@ -41,6 +41,7 @@ const S = {
   smoothTip: null,
   prevTip: null,
   mode: 0,               // 0 idle, 1 draw, 2 move, 3 delete
+  strokeBlocked: false,  // بعد العزف: مفيش رسم لحد ما الصباع يبعد عن الآلة
   rawFingers: 0,
   candidate: 0,
   candidateSince: 0,
@@ -49,7 +50,13 @@ const S = {
   instruments: [],
   selected: null,
   dragLast: null,
-  skeleton: true,
+  skeleton: 'auto',     // auto = هيكل الإيد في وضع السكون بس | on | off
+  handIdx: -1,
+  penSpeed: 0,
+  penAt: 0,
+  speedHist: [],
+  contacts: [],
+  sim: null,            // اختبار: landmarks صناعية بدل الكاميرا
   lastDetect: 0,
   demoFingers: 1,
   demoPos: null,
@@ -282,10 +289,9 @@ function readCameraHand(now) {
     }
     return S.hand;
   }
-  if (!res || !res.landmarks || !res.landmarks.length) return null;
-  // كبّر إيد (الأقرب للكاميرا)
-  let best = 0, bestArea = -1;
-  res.landmarks.forEach((lm, i) => {
+  if (!res || !res.landmarks || !res.landmarks.length) { S.handIdx = -1; return null; }
+  // مساحة كل إيد (الأقرب للكاميرا = الأكبر)
+  const areas = res.landmarks.map((lm) => {
     let minX = 1, minY = 1, maxX = 0, maxY = 0;
     for (const p of lm) {
       if (p.x < minX) minX = p.x;
@@ -293,10 +299,17 @@ function readCameraHand(now) {
       if (p.x > maxX) maxX = p.x;
       if (p.y > maxY) maxY = p.y;
     }
-    const area = (maxX - minX) * (maxY - minY);
-    if (area > bestArea) { bestArea = area; best = i; }
+    return (maxX - minX) * (maxY - minY);
   });
+  const biggest = areas.indexOf(Math.max(...areas));
+  // نفضل نفس الإيد اللي كانت شغالة، عشان القلم مايتنقلش بين إيدين في نص الخط
+  let best = biggest;
+  if (S.handIdx >= 0 && S.handIdx < res.landmarks.length && areas[S.handIdx] > areas[biggest] * 0.65) {
+    best = S.handIdx;
+  }
+  S.handIdx = best;
   const lm = res.landmarks[best];
+  // صباع واحد بس هو القلم: رأس السبابة (8)
   return { landmarks: lm, fingers: fingerCount(lm), tip: mapPoint(lm[8]) };
 }
 
@@ -379,52 +392,108 @@ function pianoKeyAt(inst, p) {
   return null;
 }
 
-function playTouch(p, prev, now) {
-  // بيانو
-  for (const inst of S.instruments) {
-    if (inst.type !== 'piano') continue;
-    const inside = p.x >= inst.x - 6 && p.x <= inst.x + inst.w + 6 && p.y >= inst.y - 6 && p.y <= inst.y + inst.h + 6;
-    if (!inside) { inst.currentKey = null; continue; }
-    const key = pianoKeyAt(inst, p);
-    if (key && key !== inst.currentKey) {
-      inst.currentKey = key;
-      inst.pressed.set(key.midi, now);
-      audio.playPiano(key.midi, 0.95);
-    } else if (!key) {
-      inst.currentKey = null;
-    }
+// ---------------------------------------------------------------- العزف باللمس
+// قوة اللمس: الكاميرا مش بتحس بالضغط، فبناخدها من سرعة الصباع لحظة اللمس.
+// حركة سريعة = ضربة جامدة (صوت أعلى وأحدّ)، حركة بطيئة = ضربة خفيفة.
+function velFromSpeed(speed) {
+  const v = 0.26 + 0.74 * clamp((speed - 220) / 2400, 0, 1);
+  return Math.round(v * 100) / 100;
+}
+
+function peakSpeed(now, window = 150) {
+  while (S.speedHist.length && now - S.speedHist[0].t > window) S.speedHist.shift();
+  let m = 0;
+  for (const h of S.speedHist) if (h.v > m) m = h.v;
+  return m;
+}
+
+function addContact(p, kind, vel) {
+  S.contacts.push({ x: p.x, y: p.y, t: performance.now(), kind, vel });
+  if (S.contacts.length > 40) S.contacts.shift();
+  // لمس آلة = عزف، مش رسم: بنلغي الخط الحالي
+  S.stroke = [];
+  S.strokeBlocked = true;
+}
+
+// دقة في نفس المكان: الصباع يسكن شوية وبعدين يتحرك تاني
+function isTap(inst, now, stillSpeed = 210, moveSpeed = 900) {
+  if (S.penSpeed < stillSpeed) {
+    if (!inst.stillAt) inst.stillAt = now;
+    return false;
   }
-  // طبلة
-  for (const inst of S.instruments) {
-    if (inst.type !== 'drum') continue;
-    const d = Math.hypot(p.x - inst.cx, p.y - inst.cy);
-    const inside = d <= inst.r;
-    if (inside && !inst.wasInside) {
-      const edge = d > inst.r * 0.55;
-      inst.hits.push({ t: now, edge });
-      audio.playDrum(edge ? 'tak' : 'doum', 1);
-    }
-    inst.wasInside = inside;
+  const tapped = !!inst.stillAt && now - inst.stillAt > 90;
+  inst.stillAt = 0;
+  return tapped && now - (inst.lastHitAt || 0) > 150 && S.penSpeed > moveSpeed;
+}
+
+function touchPiano(inst, p, now, vel) {
+  const key = pianoKeyAt(inst, p);
+  if (!key) { inst.activeMidi = null; return; }
+  const strike = () => {
+    inst.activeMidi = key.midi;
+    inst.lastHitAt = now;
+    inst.pressed.set(key.midi, { t: now, v: vel });
+    S.lastSound = { type: 'piano', midi: key.midi, vel, t: now };
+    audio.playPiano(key.midi, vel);
+    addContact(p, 'piano', vel);
+  };
+  if (key.midi !== inst.activeMidi) { strike(); return; }
+  // نفس الكي: إعادة دق لو الصباع سكن وبعدين دق تاني
+  if (now - (inst.lastHitAt || 0) > 240 && isTap(inst, now)) strike();
+}
+
+function touchDrum(inst, p, now, vel) {
+  const d = Math.hypot(p.x - inst.cx, p.y - inst.cy);
+  const inside = d <= inst.r;
+  if (!inside) { inst.wasInside = false; return; }
+  // نص الطبلة صوت، وطرفها صوت تاني
+  const zone = d > inst.r * 0.6 ? 'edge' : 'center';
+  const first = !inst.wasInside;
+  const changed = inst.zone !== zone;
+  const bounce = now - (inst.lastHitAt || 0) > 170 && (isTap(inst, now) || S.penSpeed > 1600);
+  if (first || changed || bounce) {
+    inst.lastHitAt = now;
+    inst.hits.push({ t: now, edge: zone === 'edge', v: vel });
+    S.lastSound = { type: 'drum', zone, vel, t: now };
+    audio.playDrum(zone === 'edge' ? 'tak' : 'doum', vel);
+    addContact(p, 'drum', vel);
   }
-  // جيتار: عبور الوتر
-  if (prev) {
-    for (const inst of S.instruments) {
-      if (inst.type !== 'guitar') continue;
-      const a = inst.a, b = inst.b;
-      const dx = b.x - a.x, dy = b.y - a.y;
-      const len = Math.hypot(dx, dy) || 1;
-      const nx = -dy / len, ny = dx / len;
-      const dPrev = (prev.x - a.x) * nx + (prev.y - a.y) * ny;
-      const dNow = (p.x - a.x) * nx + (p.y - a.y) * ny;
-      if (dPrev === 0) continue;
-      if ((dPrev > 0 && dNow <= 0) || (dPrev < 0 && dNow >= 0)) {
-        const travel = Math.abs(dNow - dPrev);
-        if (travel < 2) continue;
-        inst.vib = now;
-        inst.plucked = now;
-        audio.playGuitar(inst.midi, clamp(0.55 + travel / 60, 0.5, 1));
-      }
-    }
+  inst.wasInside = true;
+  inst.zone = zone;
+}
+
+function touchGuitar(inst, prev, p, now, vel) {
+  if (!prev) return;
+  const a = inst.a, b = inst.b;
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const len2 = dx * dx + dy * dy || 1;
+  const len = Math.sqrt(len2);
+  const nx = -dy / len, ny = dx / len;
+  const dPrev = (prev.x - a.x) * nx + (prev.y - a.y) * ny;
+  const dNow = (p.x - a.x) * nx + (p.y - a.y) * ny;
+  // لازم الصباع يبقى قريب من الوتر، مش قافز عليه من بعيد
+  if (Math.abs(dPrev) > 70) return;
+  if (!((dPrev > 0 && dNow <= 0) || (dPrev < 0 && dNow >= 0))) return;
+  const travel = Math.abs(dNow - dPrev);
+  if (travel < 1.2) return;
+  // مكان الضربة على الوتر: 0 = عند الطرف (أحدّ)، 1 = في النص (أدفأ)
+  const t = clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / len2, 0, 1);
+  const tone = Math.abs(t - 0.5) * 2;   // 1 = عند الطرف (أحدّ)، 0 = في النص (أدفأ)
+  inst.vib = now;
+  inst.plucked = now;
+  inst.pluckAt = t;
+  inst.lastHitAt = now;
+  S.lastSound = { type: 'guitar', midi: inst.midi, vel, tone, t: now };
+  audio.playGuitar(inst.midi, vel, tone);
+  addContact(p, 'guitar', vel);
+}
+
+function touchFrame(p, prev, now) {
+  const vel = velFromSpeed(peakSpeed(now));
+  for (const inst of S.instruments) {
+    if (inst.type === 'piano') touchPiano(inst, p, now, vel);
+    else if (inst.type === 'drum') touchDrum(inst, p, now, vel);
+    else if (inst.type === 'guitar') touchGuitar(inst, prev, p, now, vel);
   }
 }
 
@@ -432,10 +501,14 @@ function playTouch(p, prev, now) {
 function update(now) {
   // إيد
   let hand = null;
-  if (S.source === 'demo') hand = readDemoHand();
+  if (S.sim && S.sim.landmarks) {
+    const lm = S.sim.landmarks;
+    hand = { landmarks: lm, fingers: fingerCount(lm), tip: mapPoint(lm[8]) };
+  } else if (S.source === 'demo') hand = readDemoHand();
   else hand = readCameraHand(now);
 
   S.hand = hand;
+  const dt = clamp(now - (S.penAt || now - 16), 1, 120);
   if (hand) {
     if (!S.smoothTip) S.smoothTip = { ...hand.tip };
     else {
@@ -446,6 +519,8 @@ function update(now) {
   } else {
     S.smoothTip = null;
     S.rawFingers = 0;
+    S.speedHist.length = 0;
+    S.penSpeed = 0;
   }
 
   // تثبيت الوضع (مايترعش)
@@ -457,12 +532,28 @@ function update(now) {
 
   const p = S.smoothTip;
 
+  // سرعة الصباع (px/ثانية) — منها بتتحدد قوة الضربة
+  if (p && S.prevTip) {
+    const inst = Math.hypot(p.x - S.prevTip.x, p.y - S.prevTip.y) / (dt / 1000);
+    S.penSpeed = S.penSpeed * 0.55 + inst * 0.45;
+    S.speedHist.push({ t: now, v: inst });
+  }
+  S.penAt = now;
+
   if (S.mode === 1 && p) {
     const overInstrument = instrumentAt(p) !== null;
-    playTouch(p, S.prevTip, now);
-    if (!overInstrument) {
+    if (!overInstrument) S.strokeBlocked = false;
+    touchFrame(p, S.prevTip, now);
+    if (!overInstrument && !S.strokeBlocked) {
       const last = S.stroke[S.stroke.length - 1];
-      if (!last || Math.hypot(p.x - last.x, p.y - last.y) > 3) S.stroke.push({ x: p.x, y: p.y, t: now });
+      const jump = last ? Math.hypot(p.x - last.x, p.y - last.y) : 0;
+      if (last && jump > Math.max(150, view.w * 0.16)) {
+        // قفزة كبيرة = الإيد اتفقدت ورجعت، أو إيد تانية — نقفل الخط ونبدأ واحد جديد
+        finalizeStroke(now);
+        S.stroke = [{ x: p.x, y: p.y, t: now }];
+      } else if (!last || jump > 3) {
+        S.stroke.push({ x: p.x, y: p.y, t: now });
+      }
       if (S.stroke.length > 4000) S.stroke.shift();
     }
   } else if (S.mode === 2 && p) {
@@ -502,8 +593,10 @@ function drawPiano(inst, now) {
 
   for (const k of inst.keys) {
     if (k.black) continue;
-    const pressedAt = inst.pressed.get(k.midi) || 0;
-    const lit = now - pressedAt < 260 ? 1 - (now - pressedAt) / 260 : 0;
+    const pr = inst.pressed.get(k.midi);
+    const pressedAt = pr ? pr.t : 0;
+    const hitVel = pr ? pr.v : 1;
+    const lit = now - pressedAt < 300 ? (1 - (now - pressedAt) / 300) * (0.55 + 0.45 * hitVel) : 0;
     const g = ctx.createLinearGradient(0, k.y, 0, k.y + k.h);
     if (lit > 0) {
       g.addColorStop(0, `rgba(180,255,255,${0.85 + 0.15 * lit})`);
@@ -532,8 +625,10 @@ function drawPiano(inst, now) {
 
   for (const k of inst.keys) {
     if (!k.black) continue;
-    const pressedAt = inst.pressed.get(k.midi) || 0;
-    const lit = now - pressedAt < 260 ? 1 - (now - pressedAt) / 260 : 0;
+    const pr = inst.pressed.get(k.midi);
+    const pressedAt = pr ? pr.t : 0;
+    const hitVel = pr ? pr.v : 1;
+    const lit = now - pressedAt < 300 ? (1 - (now - pressedAt) / 300) * (0.55 + 0.45 * hitVel) : 0;
     const g = ctx.createLinearGradient(0, k.y, 0, k.y + k.h);
     g.addColorStop(0, lit > 0 ? 'rgba(255,120,220,1)' : '#131a2b');
     g.addColorStop(1, lit > 0 ? 'rgba(255,91,209,.8)' : '#060a14');
@@ -584,6 +679,21 @@ function drawGuitar(inst, now) {
   drawLine(3.4, 'rgba(255,205,120,.85)', 18);
   drawLine(1.4, 'rgba(255,255,240,.98)', 8);
 
+  // نقطة الضربة على الوتر
+  if (inst.pluckAt != null && now - (inst.plucked || 0) < 320) {
+    const k = 1 - (now - inst.plucked) / 320;
+    const px = a.x + dx * inst.pluckAt;
+    const py = a.y + dy * inst.pluckAt;
+    ctx.save();
+    ctx.fillStyle = `rgba(255,235,180,${0.75 * k})`;
+    ctx.shadowColor = 'rgba(255,220,150,.9)';
+    ctx.shadowBlur = 20 * k;
+    ctx.beginPath();
+    ctx.arc(px, py, 4 + 7 * k, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
   // اسم النوتة عند طرف الوتر
   const midX = (a.x + b.x) / 2 + nx * -34;
   const midY = (a.y + b.y) / 2 + ny * -34;
@@ -629,8 +739,10 @@ function drawDrum(inst, now) {
 
   for (const hit of inst.hits) {
     const age = (now - hit.t) / 700;
-    ctx.strokeStyle = hit.edge ? `rgba(255,190,90,${0.7 * (1 - age)})` : `rgba(255,120,60,${0.75 * (1 - age)})`;
-    ctx.lineWidth = 3 * (1 - age) + 0.5;
+    const hv = hit.v == null ? 1 : hit.v;
+    const a = (hit.edge ? 0.7 : 0.75) * (1 - age) * (0.45 + 0.55 * hv);
+    ctx.strokeStyle = hit.edge ? `rgba(255,190,90,${a})` : `rgba(255,120,60,${a})`;
+    ctx.lineWidth = 3 * (1 - age) * (0.5 + 0.7 * hv) + 0.5;
     ctx.beginPath();
     ctx.arc(cx, cy, r * (0.35 + age * 0.75), 0, Math.PI * 2);
     ctx.stroke();
@@ -693,7 +805,9 @@ function drawHand(now) {
   const hand = S.hand;
   const p = S.smoothTip;
   if (!p) return;
-  if (S.skeleton && hand && hand.landmarks) {
+  // الهيكل بيبان في وضع السكون بس (أو لو اتفتح بـ h) — القلم لوحده هو اللي بيرسم
+  const showSkeleton = S.skeleton === 'on' || (S.skeleton === 'auto' && S.mode === 0);
+  if (showSkeleton && hand && hand.landmarks) {
     const pts = hand.landmarks.map(mapPoint);
     ctx.save();
     ctx.lineCap = 'round';
@@ -727,19 +841,35 @@ function drawHand(now) {
     ctx.restore();
   }
   const color = S.mode === 2 ? '255,180,78' : S.mode === 3 ? '255,91,209' : '78,240,255';
+  const hot = clamp((S.penSpeed - 400) / 2200, 0, 1);
   ctx.save();
   ctx.shadowColor = `rgba(${color},.9)`;
-  ctx.shadowBlur = 22;
-  ctx.strokeStyle = `rgba(${color},.95)`;
-  ctx.lineWidth = 2.4;
+  ctx.shadowBlur = 18;
+  ctx.strokeStyle = `rgba(${color},${0.55 + 0.4 * hot})`;
+  ctx.lineWidth = 1.6;
   ctx.beginPath();
-  ctx.arc(p.x, p.y, 15 + Math.sin(now / 220) * 2, 0, Math.PI * 2);
+  ctx.arc(p.x, p.y, 11 + Math.sin(now / 220) * 1.4, 0, Math.PI * 2);
   ctx.stroke();
-  ctx.fillStyle = `rgba(${color},.95)`;
+  ctx.fillStyle = `rgba(${color},.98)`;
   ctx.beginPath();
-  ctx.arc(p.x, p.y, 4.5, 0, Math.PI * 2);
+  ctx.arc(p.x, p.y, 3.4 + hot * 1.6, 0, Math.PI * 2);
   ctx.fill();
   ctx.restore();
+}
+
+function drawContacts(now) {
+  S.contacts = S.contacts.filter((c) => now - c.t < 460);
+  for (const c of S.contacts) {
+    const k = 1 - (now - c.t) / 460;
+    const rad = 9 + (1 - k) * (22 + 26 * (c.vel || 0.5));
+    ctx.save();
+    ctx.strokeStyle = `rgba(255,255,255,${0.55 * k})`;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(c.x, c.y, rad, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
 }
 
 function draw(now) {
@@ -751,6 +881,7 @@ function draw(now) {
   }
   drawSelection(now);
   if (S.mode === 1) drawStroke();
+  drawContacts(now);
   drawHand(now);
 }
 
@@ -800,7 +931,7 @@ async function startCamera() {
   S.phase = 'loading';
   ui.intro.classList.add('hidden');
   ui.loader.classList.remove('hidden');
-  ui.loaderText.textContent = 'بفتح الكاميرا…';
+  ui.loaderText.textContent = 'Loading…';
   await startAudio();
 
   try {
@@ -825,7 +956,7 @@ async function startCamera() {
     return;
   }
 
-  ui.loaderText.textContent = 'بجهّز تتبع الصوابع… (مرة واحدة بس)';
+  ui.loaderText.textContent = 'Loading…';
   try {
     const mod = await import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/vision_bundle.mjs');
     const fileset = await mod.FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/wasm');
@@ -908,7 +1039,10 @@ window.addEventListener('keydown', (e) => {
       video.classList.remove('hidden');
     }
   }
-  if (e.key === 'h' || e.key === 'H') S.skeleton = !S.skeleton;
+  if (e.key === 'h' || e.key === 'H') {
+    S.skeleton = S.skeleton === 'auto' ? 'on' : S.skeleton === 'on' ? 'off' : 'auto';
+    toast(S.skeleton === 'auto' ? 'الهيكل: في السكون بس' : S.skeleton === 'on' ? 'الهيكل: ظاهر دايمًا' : 'الهيكل: مخفي', 1100);
+  }
   if (e.key === 'd' || e.key === 'D') {
     const on = document.body.classList.toggle('dim');
     toast(on ? 'الخلفية أغمق شوية' : 'الفيديو رجع واضح', 1100);
@@ -1038,5 +1172,43 @@ window.__stage = {
     }
   },
   peak() { return audio.peak(); },
+  speed() { return Math.round(S.penSpeed); },
+  lastSound() { return S.lastSound || null; },
+  drumHits(index = 0) {
+    const d = S.instruments.filter((i) => i.type === 'drum')[index];
+    return d ? d.hits.map((h) => ({ edge: h.edge, v: h.v })) : [];
+  },
+  strokePoints() { return S.stroke.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) })); },
+  contacts() { return S.contacts.length; },
+  simLandmarks(lm) {
+    if (S.phase !== 'live') startDemo();
+    S.sim = lm ? { landmarks: lm } : null;
+    return !!S.sim;
+  },
+  simClear() { S.sim = null; },
+  fingerCount(lm) { return fingerCount(lm); },
+  viewSize() { return { w: view.w, h: view.h }; },
+  keyInfo(index = 0, which = 'white') {
+    const p = S.instruments.filter((i) => i.type === 'piano')[index];
+    if (!p) return null;
+    const keys = p.keys.filter((k) => (which === 'black' ? k.black : !k.black));
+    return keys.map((k) => ({ midi: k.midi, x: k.x + k.w / 2, y: k.y + k.h * 0.72, w: k.w, h: k.h }));
+  },
+  drumInfo(index = 0) {
+    const d = S.instruments.filter((i) => i.type === 'drum')[index];
+    return d ? { cx: d.cx, cy: d.cy, r: d.r } : null;
+  },
+  guitarInfo(index = 0) {
+    const g = S.instruments.filter((i) => i.type === 'guitar')[index];
+    if (!g) return null;
+    const dx = g.b.x - g.a.x, dy = g.b.y - g.a.y;
+    const len = Math.hypot(dx, dy) || 1;
+    return { a: g.a, b: g.b, nx: -dy / len, ny: dx / len, midi: g.midi, mid: { x: (g.a.x + g.b.x) / 2, y: (g.a.y + g.b.y) / 2 } };
+  },
+  pressed(index = 0) {
+    const p = S.instruments.filter((i) => i.type === 'piano')[index];
+    if (!p) return [];
+    return [...p.pressed.entries()].map(([midi, o]) => ({ midi, v: o.v, t: Math.round(o.t) }));
+  },
   clear() { S.instruments = []; S.stroke = []; updateHud(true); },
 };
