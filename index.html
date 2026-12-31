@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#212121" />
 <title>HANDS</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 fill=%27%23212121%27/%3E%3Ctext x=%2732%27 y=%2744%27 font-family=%27Georgia,serif%27 font-size=%2734%27 fill=%27%23FAFAFA%27 text-anchor=%27middle%27%3EH%3C/text%3E%3C/svg%3E" />
-<link rel="stylesheet" href="style.css?v=6" />
+<link rel="stylesheet" href="style.css?v=7" />
 </head>
 <body>
   <div id="app">
@@ -48,6 +48,16 @@
       <span class="muted">move = finger · 1 / 2 / 3 = fingers · esc</span>
     </div>
 
+    <div id="deck" class="deck">
+      <canvas id="scope" class="scope"></canvas>
+      <div class="deck-row">
+        <div class="deck-time" id="recTime">0.0s</div>
+        <button id="btnRec" class="rec" aria-label="Record"><span class="dot"></span></button>
+        <button id="btnLoop" class="loop" aria-label="Loop" disabled>Loop</button>
+      </div>
+    </div>
+    <canvas id="corner" class="corner"></canvas>
+
     <div id="loader" class="overlay hidden">
       <div class="loader-inner">
         <div class="spinner"></div>
@@ -56,6 +66,6 @@
     </div>
   </div>
 
-  <script type="module" src="app.js?v=6"></script>
+  <script type="module" src="app.js?v=7"></script>
 </body>
 </html>
