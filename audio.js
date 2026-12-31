@@ -253,6 +253,111 @@ export class AudioEngine {
     this.synthDrum(this.ctx, this.master, kind, vel, this.ctx.currentTime + 0.002);
   }
 
+  // ---------------- what the sound is doing right now ----------------
+  // Real analyser data: RMS + peak from the waveform, spectrum from the FFT.
+  levels() {
+    if (!this.analyser) return { rms: 0, peak: 0, spectrum: null };
+    if (!this._td) {
+      this._td = new Float32Array(this.analyser.fftSize);
+      this._fd = new Uint8Array(this.analyser.frequencyBinCount);
+    }
+    this.analyser.getFloatTimeDomainData(this._td);
+    this.analyser.getByteFrequencyData(this._fd);
+    let sum = 0, peak = 0;
+    for (let i = 0; i < this._td.length; i++) {
+      const v = this._td[i];
+      sum += v * v;
+      const a = Math.abs(v);
+      if (a > peak) peak = a;
+    }
+    return { rms: Math.sqrt(sum / this._td.length), peak, spectrum: this._fd };
+  }
+
+  // ---------------- recording (real samples -> wav) ----------------
+  startRecorder() {
+    const ctx = this.ctx;
+    if (!ctx || this.recording) return false;
+    const node = ctx.createScriptProcessor(4096, 1, 1);
+    this.recChunks = [];
+    this.recFrames = 0;
+    node.onaudioprocess = (e) => {
+      if (!this.recording) return;
+      const d = e.inputBuffer.getChannelData(0);
+      this.recChunks.push(new Float32Array(d));
+      this.recFrames += d.length;
+    };
+    this.recTap = ctx.createGain();
+    this.recTap.gain.value = 1;
+    this.master.connect(this.recTap);
+    this.recTap.connect(node);
+    const mute = ctx.createGain();
+    mute.gain.value = 0;
+    node.connect(mute);
+    mute.connect(ctx.destination);
+    this.recMute = mute;
+    this.rec = node;
+    this.recording = true;
+    return true;
+  }
+
+  recordedSeconds() {
+    if (!this.ctx) return 0;
+    return this.recFrames / this.ctx.sampleRate;
+  }
+
+  stopRecorder() {
+    if (!this.recording) return null;
+    this.recording = false;
+    try { this.rec.disconnect(); } catch (e) {}
+    try { this.recTap.disconnect(); } catch (e) {}
+    try { this.recMute.disconnect(); } catch (e) {}
+    const ctx = this.ctx;
+    const total = this.recFrames;
+    if (!ctx || !total) return null;
+    const data = new Float32Array(total);
+    let off = 0;
+    for (const c of this.recChunks) {
+      const n = Math.min(c.length, total - off);
+      data.set(c.subarray(0, n), off);
+      off += n;
+      if (off >= total) break;
+    }
+    this.recChunks = [];
+    const buffer = ctx.createBuffer(1, total, ctx.sampleRate);
+    buffer.copyToChannel(data, 0);
+    return { wav: encodeWav(data, ctx.sampleRate), buffer, seconds: total / ctx.sampleRate };
+  }
+
+  // ---------------- loop ----------------
+  setLoopBuffer(buffer) { this.loopBuf = buffer; }
+
+  setLoop(on) {
+    this.stopLoop();
+    if (!on || !this.loopBuf || !this.ctx) { this.looping = false; return false; }
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.loopBuf;
+    src.loop = true;
+    const g = this.ctx.createGain();
+    g.gain.value = 0.85;
+    src.connect(g);
+    g.connect(this.master);
+    src.start();
+    this.loopSrc = src;
+    this.loopGain = g;
+    this.looping = true;
+    return true;
+  }
+
+  stopLoop() {
+    if (this.loopSrc) {
+      try { this.loopSrc.stop(); } catch (e) {}
+      try { this.loopSrc.disconnect(); } catch (e) {}
+      this.loopSrc = null;
+    }
+    if (this.loopGain) { try { this.loopGain.disconnect(); } catch (e) {} this.loopGain = null; }
+    this.looping = false;
+  }
+
   // ------------- offline audio check (for testing) -------------
   async offlineCheck() {
     const sr = 44100;
@@ -291,4 +396,32 @@ export class AudioEngine {
     }
     return out;
   }
+}
+
+// 16-bit PCM mono wav
+function encodeWav(samples, sampleRate) {
+  const len = samples.length;
+  const buf = new ArrayBuffer(44 + len * 2);
+  const view = new DataView(buf);
+  const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + len * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, len * 2, true);
+  let off = 44;
+  for (let i = 0; i < len; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    off += 2;
+  }
+  return new Blob([view], { type: 'audio/wav' });
 }
