@@ -208,7 +208,7 @@ body.dim #app::after{
 
 /* ---------------- mouse bar ---------------- */
 .demobar{
-  position:absolute;bottom:206px;left:50%;transform:translateX(-50%);
+  position:absolute;bottom:252px;left:50%;transform:translateX(-50%);
   display:flex;align-items:center;gap:8px;
   padding:10px 14px;border-radius:16px;
   background:var(--panel);border:1px solid var(--line);
