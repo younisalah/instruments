@@ -140,32 +140,35 @@ function countCorners(turns, thr = 26, minGap = 10) {
   return count;
 }
 
-// the corners themselves, taken from the simplified polyline
-function cornerPoints(pts, closed) {
-  const body = closed ? pts.slice(0, -1) : pts.slice();
-  if (body.length < 3) return body;
-  let turns = 0;
-  let best = null;
+// the corners themselves, taken from the simplified polyline, strongest first
+function cornerList(pts, closed) {
+  const body = closed && pts.length > 3 && dist(pts[0], pts[pts.length - 1]) < 12
+    ? pts.slice(0, -1)
+    : pts.slice();
   const corners = [];
-  for (let i = 0; i < body.length; i++) {
-    const prev = body[(i - 1 + body.length) % body.length];
-    const here = body[i];
-    const next = body[(i + 1) % body.length];
-    const v1x = here.x - prev.x, v1y = here.y - prev.y;
-    const v2x = next.x - here.x, v2y = next.y - here.y;
-    const n1 = Math.hypot(v1x, v1y) || 1, n2 = Math.hypot(v2x, v2y) || 1;
-    const cos = Math.max(-1, Math.min(1, (v1x * v2x + v1y * v2y) / (n1 * n2)));
-    const ang = (Math.acos(cos) * 180) / Math.PI;
-    if (ang > 18) corners.push({ p: here, ang });
+  if (body.length >= 3) {
+    for (let i = 0; i < body.length; i++) {
+      const prev = body[(i - 1 + body.length) % body.length];
+      const here = body[i];
+      const next = body[(i + 1) % body.length];
+      const v1x = here.x - prev.x, v1y = here.y - prev.y;
+      const v2x = next.x - here.x, v2y = next.y - here.y;
+      const n1 = Math.hypot(v1x, v1y) || 1, n2 = Math.hypot(v2x, v2y) || 1;
+      const cos = Math.max(-1, Math.min(1, (v1x * v2x + v1y * v2y) / (n1 * n2)));
+      const ang = (Math.acos(cos) * 180) / Math.PI;
+      if (ang > 15) corners.push({ p: here, ang, i });
+    }
   }
-  if (corners.length >= 3) return corners.slice(0, 4).map((c) => c.p);
-  // fall back: take the three points furthest apart on the outline
-  const all = body.slice();
+  return corners;
+}
+
+// the three points that best describe a closed shape with no clear corners
+function spreadTriple(pts) {
+  const all = pts.slice();
   const a = all[0];
-  const far = (q) => Math.max(...all.map((r) => dist(q, r)));
   let b = all[0], bd = -1;
   for (const q of all) { const d = dist(a, q); if (d > bd) { bd = d; b = q; } }
-  let c = all[0]; let cd = -1;
+  let c = all[0], cd = -1;
   for (const q of all) { const d = perpDistance(q, a, b); if (d > cd) { cd = d; c = q; } }
   return [a, b, c];
 }
@@ -211,11 +214,18 @@ export function classifyStroke(rawPoints, opts = {}) {
   // ---------- closed: square (fills the box) or triangle (fills half of it) ----------
   if (closedness > 0.5) {
     const simplified = rdp(smooth, Math.max(8, total * 0.05));
-    const vertices = cornerPoints(simplified, true);
+    // a square fills its box, a triangle fills half of it
     if (fill >= 0.72 && corners >= 3) {
       return { type: 'square', score: Math.min(1, fill) * closedness, ...base };
     }
-    if (fill >= 0.3 && fill < 0.72 && aspect > 0.28 && vertices.length === 3 && corners >= 2) {
+    if (fill >= 0.3 && fill < 0.72 && aspect > 0.28) {
+      let vertices;
+      const list = cornerList(simplified, true);
+      if (list.length >= 3) {
+        vertices = list.slice().sort((p, q) => q.ang - p.ang).slice(0, 3).sort((p, q) => p.i - q.i).map((c) => c.p);
+      } else {
+        vertices = spreadTriple(simplified);
+      }
       return { type: 'triangle', score: (1 - Math.abs(fill - 0.5) * 2) * closedness, vertices, ...base };
     }
     return null;
