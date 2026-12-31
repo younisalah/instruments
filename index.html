@@ -6,7 +6,7 @@
 <meta name="theme-color" content="#212121" />
 <title>HANDS</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 64 64%27%3E%3Crect width=%2764%27 height=%2764%27 fill=%27%23212121%27/%3E%3Ctext x=%2732%27 y=%2744%27 font-family=%27Georgia,serif%27 font-size=%2734%27 fill=%27%23FAFAFA%27 text-anchor=%27middle%27%3EH%3C/text%3E%3C/svg%3E" />
-<link rel="stylesheet" href="style.css" />
+<link rel="stylesheet" href="style.css?v=6" />
 </head>
 <body>
   <div id="app">
@@ -17,16 +17,17 @@
       <div class="chip" id="modeChip"><span class="dot"></span><span id="modeText">Waiting for hand</span></div>
       <div class="chip ghost" id="countChip">Instruments <b id="countNum">0</b></div>
       <div class="spacer"></div>
+      <div class="chip ghost" id="pressChip">Press <b id="pressNum">0</b></div>
       <div class="chip ghost" id="fpsChip">—</div>
     </header>
 
     <div id="toast" class="toast"></div>
 
     <footer id="legend">
-      <span><b>1</b> Draw with your hand: square = piano, circle = drum, line = string</span>
+      <span><b>1</b> Draw with your hand: square = piano, triangle = drum, line = string</span>
       <span><b>2</b> Two fingers move an instrument</span>
       <span><b>3</b> Three fingers erase</span>
-      <span class="muted">Keys, strings and the drum play when your finger lands on them · <b class="k">d</b> dim · <b class="k">h</b> outline</span>
+      <span class="muted">Curl your finger on a key, a string or the drum to play: straight = silent, curled = hard · <b class="k">d</b> dim · <b class="k">h</b> outline</span>
     </footer>
 
     <div id="intro" class="overlay">
@@ -42,7 +43,7 @@
     <div id="demoBar" class="demobar hidden">
       <span class="tag">Mouse</span>
       <button data-shape="square">Square</button>
-      <button data-shape="circle">Circle</button>
+      <button data-shape="triangle">Triangle</button>
       <button data-shape="swipe">Line</button>
       <span class="muted">move = finger · 1 / 2 / 3 = fingers · esc</span>
     </div>
@@ -55,6 +56,6 @@
     </div>
   </div>
 
-  <script type="module" src="app.js"></script>
+  <script type="module" src="app.js?v=6"></script>
 </body>
 </html>

@@ -89,6 +89,9 @@ body.dim #app::after{
   color:var(--g200);
 }
 .chip.ghost{color:var(--g400)}
+.chip.mid b{color:var(--g300)}
+.chip.hot{color:var(--g50)}
+.chip.hot b{color:var(--g50)}
 .chip b{color:var(--g50);font-variant-numeric:tabular-nums;font-weight:400}
 .chip .dot{
   width:6px;height:6px;border-radius:50%;

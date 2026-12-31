@@ -1,7 +1,7 @@
 // HANDS - one page: camera + hand tracking (MediaPipe) + shapes that become instruments.
 import { AudioEngine, noteName } from './audio.js';
 import { PenFilter } from './track.js';
-import { classifyStroke } from './shapes.js';
+import { classifyStroke, simplifyPath } from './shapes.js';
 
 const $ = (id) => document.getElementById(id);
 const video = $('cam');
@@ -14,6 +14,7 @@ const ui = {
   toast: $('toast'), intro: $('intro'), loader: $('loader'),
   loaderText: $('loaderText'), introNote: $('introNote'),
   demoBar: $('demoBar'),
+  pressChip: $('pressChip'), pressNum: $('pressNum'),
 };
 
 const view = { w: 0, h: 0, dpr: 1 };
@@ -60,6 +61,9 @@ const S = {
   speedHist: [],
   contacts: [],
   sim: null,            // test hook: synthetic landmarks instead of the camera
+  bend: 0,               // index finger bend, 0 = straight, 1 = fully curled
+  bendSmooth: 0,
+  demoBend: 0,           // mouse mode has no joints: pointer down = pressing
   lastDetect: 0,
   demoFingers: 1,
   demoPos: null,
@@ -130,6 +134,8 @@ function scaleInstrument(inst, sx, sy) {
     layoutPiano(inst);
   } else if (inst.type === 'drum') {
     inst.cx *= sx; inst.cy *= sy; inst.r *= s;
+    inst.inradius *= s;
+    for (const q of inst.tri) { q.x *= sx; q.y *= sy; }
   } else if (inst.type === 'guitar') {
     inst.a.x *= sx; inst.a.y *= sy; inst.b.x *= sx; inst.b.y *= sy;
   }
@@ -172,13 +178,63 @@ function addPiano(bbox) {
   return inst;
 }
 
-function addDrum(center, radius) {
-  const r = clamp(radius, 80, Math.min(view.w, view.h) * 0.30);
-  const cx = clamp(center.x, r + 16, view.w - r - 16);
-  const cy = clamp(center.y, r + 90, view.h - r - 60);
-  const inst = { id: S.idSeq++, type: 'drum', cx, cy, r, hits: [], wasInside: false, born: performance.now() };
+// the drum is the triangle the hand drew: three straight sides, nothing round
+function pointInTriangle(p, tri) {
+  if (!tri) return false;
+  const [a, b, c] = tri;
+  const s = (a.y - c.y) * (p.x - c.x) + (c.x - a.x) * (p.y - c.y);
+  const t = (c.y - b.y) * (p.x - c.x) + (b.x - c.x) * (p.y - c.y);
+  if ((s < 0) !== (t < 0) && s !== 0 && t !== 0) return false;
+  const d = (b.y - a.y) * (p.x - a.x) + (a.x - b.x) * (p.y - a.y);
+  return d === 0 || (d < 0) === (s + t <= 0);
+}
+
+function distToTriEdges(p, tri) {
+  if (!tri) return Infinity;
+  let m = Infinity;
+  for (let i = 0; i < 3; i++) m = Math.min(m, distToSegment(p, tri[i], tri[(i + 1) % 3]));
+  return m;
+}
+
+function triCentroid(tri) {
+  return { x: (tri[0].x + tri[1].x + tri[2].x) / 3, y: (tri[0].y + tri[1].y + tri[2].y) / 3 };
+}
+
+function triInradius(tri) {
+  const area = Math.abs((tri[1].x - tri[0].x) * (tri[2].y - tri[0].y) - (tri[2].x - tri[0].x) * (tri[1].y - tri[0].y)) / 2;
+  const per = Math.hypot(tri[1].x - tri[0].x, tri[1].y - tri[0].y)
+    + Math.hypot(tri[2].x - tri[1].x, tri[2].y - tri[1].y)
+    + Math.hypot(tri[0].x - tri[2].x, tri[0].y - tri[2].y) || 1;
+  return (2 * area) / per;
+}
+
+function addDrumFromTriangle(vertices) {
+  const tri = vertices.map((q) => ({ x: q.x, y: q.y }));
+  // keep the drawn triangle on screen
+  const minX = Math.min(tri[0].x, tri[1].x, tri[2].x), maxX = Math.max(tri[0].x, tri[1].x, tri[2].x);
+  const minY = Math.min(tri[0].y, tri[1].y, tri[2].y), maxY = Math.max(tri[0].y, tri[1].y, tri[2].y);
+  let dx = 0, dy = 0;
+  const m = 26;
+  if (minX < m) dx = m - minX;
+  if (maxX + dx > view.w - m) dx = view.w - m - maxX;
+  if (minY < m + 56) dy = m + 56 - minY;
+  if (maxY + dy > view.h - m - 40) dy = view.h - m - 40 - maxY;
+  for (const q of tri) { q.x += dx; q.y += dy; }
+  const c = triCentroid(tri);
+  let r = 0;
+  for (const q of tri) r = Math.max(r, Math.hypot(q.x - c.x, q.y - c.y));
+  const inst = {
+    id: S.idSeq++, type: 'drum', cx: c.x, cy: c.y, r,
+    tri, inradius: Math.max(12, triInradius(tri)),
+    hits: [], wasInside: false, born: performance.now(),
+  };
   S.instruments.push(inst);
   return inst;
+}
+
+// the middle of the triangle is one sound, the sides are another
+function drumZone(inst, p) {
+  return distToTriEdges(p, inst.tri) < inst.inradius * 0.45 ? 'edge' : 'center';
 }
 
 function addGuitar(a, b) {
@@ -202,7 +258,7 @@ function instrumentAt(p) {
     if (inst.type === 'piano') {
       if (p.x >= inst.x - 6 && p.x <= inst.x + inst.w + 6 && p.y >= inst.y - 6 && p.y <= inst.y + inst.h + 6) return inst;
     } else if (inst.type === 'drum') {
-      if (Math.hypot(p.x - inst.cx, p.y - inst.cy) <= inst.r + 8) return inst;
+      if (pointInTriangle(p, inst.tri) || distToTriEdges(p, inst.tri) <= 8) return inst;
     } else if (inst.type === 'guitar') {
       if (distToSegment(p, inst.a, inst.b) < 20) return inst;
     }
@@ -217,7 +273,7 @@ function nearestInstrument(p, maxD = 240) {
     if (inst.type === 'piano') {
       d = Math.hypot(p.x - (inst.x + inst.w / 2), p.y - (inst.y + inst.h / 2));
     } else if (inst.type === 'drum') {
-      d = Math.hypot(p.x - inst.cx, p.y - inst.cy);
+      d = pointInTriangle(p, inst.tri) ? 0 : distToTriEdges(p, inst.tri);
     } else {
       d = distToSegment(p, inst.a, inst.b);
     }
@@ -232,15 +288,15 @@ const NAME = { piano: 'Piano', guitar: 'String', drum: 'Drum' };
 function createFromStroke(points) {
   const res = classifyStroke(points);
   if (!res) {
-    toast('Shape not clear - draw a square, a circle or a line');
+    toast('Shape not clear - draw a square, a triangle or a line');
     return null;
   }
   let inst = null;
   if (res.type === 'square') {
     inst = addPiano(res.bbox);
     toast('Piano ready');
-  } else if (res.type === 'circle') {
-    inst = addDrum(res.center, res.meanR);
+  } else if (res.type === 'triangle') {
+    inst = addDrumFromTriangle(res.vertices);
     toast('Drum ready');
   } else if (res.type === 'swipe') {
     inst = addGuitar(res.start, res.end);
@@ -266,6 +322,29 @@ function fingerCount(lm) {
     if (straight && ang < 62) n++;
   }
   return n;
+}
+
+// Index-finger bend: 0 = straight (not pressing), 1 = fully curled (hardest).
+// A camera cannot feel pressure, so the bend is what sets how hard a hit is.
+function jointAngle(a, b, c) {
+  const v1x = a.x - b.x, v1y = a.y - b.y;
+  const v2x = c.x - b.x, v2y = c.y - b.y;
+  const n1 = Math.hypot(v1x, v1y) || 1, n2 = Math.hypot(v2x, v2y) || 1;
+  const cos = clamp((v1x * v2x + v1y * v2y) / (n1 * n2), -1, 1);
+  return (Math.acos(cos) * 180) / Math.PI;   // 180 = straight
+}
+
+function fingerBend(lm) {
+  if (!lm || lm.length < 21) return 0;
+  const a1 = jointAngle(lm[5], lm[6], lm[7]);   // knuckle -> first joint -> second joint
+  const a2 = jointAngle(lm[6], lm[7], lm[8]);   // first -> second -> fingertip
+  const bendDeg = (180 - a1) + (180 - a2);      // 0 straight, ~250 fully curled
+  const d = (p, q) => Math.hypot(p.x - q.x, p.y - q.y);
+  const seg = d(lm[5], lm[6]) + d(lm[6], lm[7]) + d(lm[7], lm[8]) || 1e-6;
+  const reach = d(lm[5], lm[8]) / seg;          // 1 straight, ~0.3 curled
+  const byAngle = clamp((bendDeg - 18) / 150, 0, 1);
+  const byReach = clamp((0.95 - reach) / 0.5, 0, 1);
+  return clamp(0.55 * byAngle + 0.45 * byReach, 0, 1);
 }
 
 function mapPoint(lm) {
@@ -314,12 +393,12 @@ function readCameraHand(now) {
   S.handIdx = best;
   const lm = res.landmarks[best];
   // one finger is the pen: the index fingertip (8)
-  return { landmarks: lm, fingers: fingerCount(lm), tip: mapPoint(lm[8]) };
+  return { landmarks: lm, fingers: fingerCount(lm), tip: mapPoint(lm[8]), bend: fingerBend(lm) };
 }
 
 function readDemoHand() {
   if (!S.demoPresent || !S.demoPos) return null;
-  return { landmarks: null, fingers: S.demoFingers, tip: { x: S.demoPos.x, y: S.demoPos.y } };
+  return { landmarks: null, fingers: S.demoFingers, tip: { x: S.demoPos.x, y: S.demoPos.y }, bend: S.demoBend };
 }
 
 // ---------------------------------------------------------------- modes
@@ -375,8 +454,13 @@ function moveSelected(p) {
     inst.y = clamp(inst.y + dy, 60, view.h - inst.h * 0.5);
     layoutPiano(inst);
   } else if (inst.type === 'drum') {
-    inst.cx = clamp(inst.cx + dx, inst.r * 0.4, view.w - inst.r * 0.4);
-    inst.cy = clamp(inst.cy + dy, 70, view.h - inst.r * 0.4);
+    const xs = inst.tri.map((q) => q.x), ys = inst.tri.map((q) => q.y);
+    const minX = Math.min(...xs), maxX = Math.max(...xs);
+    const minY = Math.min(...ys), maxY = Math.max(...ys);
+    const mx = clamp(dx, -minX + 10, view.w - 10 - maxX);
+    const my = clamp(dy, -minY + 64, view.h - 40 - maxY);
+    for (const q of inst.tri) { q.x += mx; q.y += my; }
+    inst.cx += mx; inst.cy += my;
   } else if (inst.type === 'guitar') {
     inst.a.x += dx; inst.a.y += dy;
     inst.b.x += dx; inst.b.y += dy;
@@ -397,19 +481,18 @@ function pianoKeyAt(inst, p) {
 }
 
 // ---------------------------------------------------------------- playing by touch
-// Touch strength: a camera cannot feel pressure, so it comes from finger speed.
-// fast = hard hit (louder, brighter), slow = soft hit.
-function velFromSpeed(speed) {
-  const v = 0.26 + 0.74 * clamp((speed - 220) / 2400, 0, 1);
-  return Math.round(v * 100) / 100;
+// The camera cannot feel pressure, so the strength of a hit comes from the bend
+// of the index finger: straight finger = not pressing, half curled = medium,
+// fully curled = hardest. Never from speed, never from depth towards the camera.
+const PRESS_MIN = 0.12;   // under this the finger counts as not pressing
+
+function pressureToVel(bend) {
+  const t = clamp((bend - PRESS_MIN) / (1 - PRESS_MIN), 0, 1);
+  return Math.round((0.18 + 0.82 * Math.pow(t, 0.85)) * 100) / 100;
 }
 
-function peakSpeed(now, window = 150) {
-  while (S.speedHist.length && now - S.speedHist[0].t > window) S.speedHist.shift();
-  let m = 0;
-  for (const h of S.speedHist) if (h.v > m) m = h.v;
-  return m;
-}
+function pressVel() { return pressureToVel(S.bendSmooth); }
+function isPressing() { return S.bendSmooth > PRESS_MIN; }
 
 function addContact(p, kind, vel) {
   S.contacts.push({ x: p.x, y: p.y, t: performance.now(), kind, vel });
@@ -419,54 +502,48 @@ function addContact(p, kind, vel) {
   S.strokeBlocked = true;
 }
 
-// a tap: the finger rests for a moment, then moves again
-function isTap(inst, now, stillSpeed = 210, moveSpeed = 900) {
-  if (S.penSpeed < stillSpeed) {
-    if (!inst.stillAt) inst.stillAt = now;
-    return false;
-  }
-  const tapped = !!inst.stillAt && now - inst.stillAt > 90;
-  inst.stillAt = 0;
-  return tapped && now - (inst.lastHitAt || 0) > 150 && S.penSpeed > moveSpeed;
-}
-
-function touchPiano(inst, p, now, vel) {
+function touchPiano(inst, p, now) {
   const key = pianoKeyAt(inst, p);
-  if (!key) { inst.activeMidi = null; return; }
-  const strike = () => {
+  if (!key || !isPressing()) { inst.activeMidi = null; inst.strikeBend = 0; return; }
+  const bend = S.bendSmooth;
+  const vel = pressVel();
+  const sameKey = key.midi === inst.activeMidi;
+  // a new key, or the same key pressed harder: that is a new strike
+  const harder = sameKey && bend - (inst.strikeBend || 0) > 0.22 && now - (inst.lastHitAt || 0) > 110;
+  if (!sameKey || harder) {
     inst.activeMidi = key.midi;
     inst.lastHitAt = now;
+    inst.strikeBend = bend;
     inst.pressed.set(key.midi, { t: now, v: vel });
-    S.lastSound = { type: 'piano', midi: key.midi, vel, t: now };
+    S.lastSound = { type: 'piano', midi: key.midi, vel, bend: +bend.toFixed(2), t: now };
     audio.playPiano(key.midi, vel);
     addContact(p, 'piano', vel);
-  };
-  if (key.midi !== inst.activeMidi) { strike(); return; }
-  // same key: strike again if the finger rested and then struck
-  if (now - (inst.lastHitAt || 0) > 240 && isTap(inst, now)) strike();
+  }
 }
 
-function touchDrum(inst, p, now, vel) {
-  const d = Math.hypot(p.x - inst.cx, p.y - inst.cy);
-  const inside = d <= inst.r;
-  if (!inside) { inst.wasInside = false; return; }
-  // centre of the drum is one sound, the edge is another
-  const zone = d > inst.r * 0.6 ? 'edge' : 'center';
+function touchDrum(inst, p, now) {
+  const inside = pointInTriangle(p, inst.tri) || distToTriEdges(p, inst.tri) <= 8;
+  if (!inside) { inst.wasInside = false; inst.strikeBend = 0; return; }
   const first = !inst.wasInside;
+  inst.wasInside = true;
+  const zone = drumZone(inst, p);
+  if (!isPressing()) { inst.strikeBend = 0; inst.zone = zone; return; }
+  const bend = S.bendSmooth;
+  const vel = pressVel();
   const changed = inst.zone !== zone;
-  const bounce = now - (inst.lastHitAt || 0) > 170 && (isTap(inst, now) || S.penSpeed > 1600);
-  if (first || changed || bounce) {
+  const harder = bend - (inst.strikeBend || 0) > 0.22 && now - (inst.lastHitAt || 0) > 130;
+  if (first || changed || harder) {
     inst.lastHitAt = now;
+    inst.strikeBend = bend;
+    inst.zone = zone;
     inst.hits.push({ t: now, edge: zone === 'edge', v: vel });
-    S.lastSound = { type: 'drum', zone, vel, t: now };
+    S.lastSound = { type: 'drum', zone, vel, bend: +bend.toFixed(2), t: now };
     audio.playDrum(zone === 'edge' ? 'tak' : 'doum', vel);
     addContact(p, 'drum', vel);
   }
-  inst.wasInside = true;
-  inst.zone = zone;
 }
 
-function touchGuitar(inst, prev, p, now, vel) {
+function touchGuitar(inst, prev, p, now) {
   if (!prev) return;
   const a = inst.a, b = inst.b;
   const dx = b.x - a.x, dy = b.y - a.y;
@@ -480,24 +557,26 @@ function touchGuitar(inst, prev, p, now, vel) {
   if (!((dPrev > 0 && dNow <= 0) || (dPrev < 0 && dNow >= 0))) return;
   const travel = Math.abs(dNow - dPrev);
   if (travel < 1.2) return;
+  if (!isPressing()) return;   // a straight finger crosses without sounding
+  const bend = S.bendSmooth;
+  const vel = pressVel();
   // where the string was struck: 0 = near the end (brighter), 1 = middle (warmer)
   const t = clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / len2, 0, 1);
-  const tone = Math.abs(t - 0.5) * 2;   // 1 = near the end (brighter), 0 = middle (warmer)
+  const tone = Math.abs(t - 0.5) * 2;
   inst.vib = now;
   inst.plucked = now;
   inst.pluckAt = t;
   inst.lastHitAt = now;
-  S.lastSound = { type: 'guitar', midi: inst.midi, vel, tone, t: now };
+  S.lastSound = { type: 'guitar', midi: inst.midi, vel, tone, bend: +bend.toFixed(2), t: now };
   audio.playGuitar(inst.midi, vel, tone);
   addContact(p, 'guitar', vel);
 }
 
 function touchFrame(p, prev, now) {
-  const vel = velFromSpeed(peakSpeed(now));
   for (const inst of S.instruments) {
-    if (inst.type === 'piano') touchPiano(inst, p, now, vel);
-    else if (inst.type === 'drum') touchDrum(inst, p, now, vel);
-    else if (inst.type === 'guitar') touchGuitar(inst, prev, p, now, vel);
+    if (inst.type === 'piano') touchPiano(inst, p, now);
+    else if (inst.type === 'drum') touchDrum(inst, p, now);
+    else if (inst.type === 'guitar') touchGuitar(inst, prev, p, now);
   }
 }
 
@@ -507,11 +586,13 @@ function update(now) {
   let hand = null;
   if (S.sim && S.sim.landmarks) {
     const lm = S.sim.landmarks;
-    hand = { landmarks: lm, fingers: fingerCount(lm), tip: mapPoint(lm[8]) };
+    hand = { landmarks: lm, fingers: fingerCount(lm), tip: mapPoint(lm[8]), bend: fingerBend(lm) };
   } else if (S.source === 'demo') hand = readDemoHand();
   else hand = readCameraHand(now);
 
   S.hand = hand;
+  S.bend = hand ? (hand.bend || 0) : 0;
+  S.bendSmooth = S.bendSmooth + (S.bend - S.bendSmooth) * 0.5;
   const dt = clamp(now - (S.penAt || now - 16), 1, 120);
   if (hand) {
     S.smoothTip = { ...S.pen.push(hand.tip, now) };
@@ -541,11 +622,13 @@ function update(now) {
   }
   S.penAt = now;
 
-  if (S.mode === 1 && p) {
+  if (p && S.mode !== 2 && S.mode !== 3) {
+    // an instrument plays whenever the finger is on it, whatever the finger count
     const overInstrument = instrumentAt(p) !== null;
-    if (!overInstrument) S.strokeBlocked = false;
     touchFrame(p, S.prevTip, now);
-    if (!overInstrument && !S.strokeBlocked) {
+    if (S.mode === 1) {
+      if (!overInstrument) S.strokeBlocked = false;
+      if (!overInstrument && !S.strokeBlocked) {
       const last = S.stroke[S.stroke.length - 1];
       const jump = last ? Math.hypot(p.x - last.x, p.y - last.y) : 0;
       if (last && jump > Math.max(150, view.w * 0.16)) {
@@ -556,6 +639,7 @@ function update(now) {
         S.stroke.push({ x: p.x, y: p.y, t: now });
       }
       if (S.stroke.length > 4000) S.stroke.shift();
+      }
     }
   } else if (S.mode === 2 && p) {
     moveSelected(p);
@@ -706,6 +790,17 @@ function drawGuitar(inst, now) {
   ctx.restore();
 }
 
+function triPath(c, tri, scale = 1) {
+  const k = triCentroid(tri);
+  c.beginPath();
+  for (let i = 0; i < 3; i++) {
+    const x = k.x + (tri[i].x - k.x) * scale;
+    const y = k.y + (tri[i].y - k.y) * scale;
+    if (i === 0) c.moveTo(x, y); else c.lineTo(x, y);
+  }
+  c.closePath();
+}
+
 function drawDrum(inst, now) {
   const { cx, cy, r } = inst;
   inst.hits = inst.hits.filter((h) => now - h.t < 700);
@@ -718,24 +813,21 @@ function drawDrum(inst, now) {
   ctx.shadowColor = 'rgba(255,140,60,.45)';
   ctx.shadowBlur = 30;
   ctx.fillStyle = g;
-  ctx.beginPath();
-  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  triPath(ctx, inst.tri);
   ctx.fill();
   ctx.restore();
 
+  ctx.lineJoin = 'miter';
   ctx.strokeStyle = 'rgba(224,224,224,.6)';
   ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  triPath(ctx, inst.tri);
   ctx.stroke();
 
   ctx.strokeStyle = 'rgba(158,158,158,.22)';
   ctx.lineWidth = 1.2;
-  ctx.beginPath();
-  ctx.arc(cx, cy, r * 0.62, 0, Math.PI * 2);
+  triPath(ctx, inst.tri, 0.62);
   ctx.stroke();
-  ctx.beginPath();
-  ctx.arc(cx, cy, r * 0.3, 0, Math.PI * 2);
+  triPath(ctx, inst.tri, 0.3);
   ctx.stroke();
 
   for (const hit of inst.hits) {
@@ -744,18 +836,20 @@ function drawDrum(inst, now) {
     const a = (hit.edge ? 0.7 : 0.75) * (1 - age) * (0.45 + 0.55 * hv);
     ctx.strokeStyle = hit.edge ? `rgba(224,224,224,${a})` : `rgba(158,158,158,${a})`;
     ctx.lineWidth = 3 * (1 - age) * (0.5 + 0.7 * hv) + 0.5;
-    ctx.beginPath();
-    ctx.arc(cx, cy, r * (0.35 + age * 0.75), 0, Math.PI * 2);
+    triPath(ctx, inst.tri, 0.35 + age * 0.75);
     ctx.stroke();
   }
 }
 
 function drawStroke() {
-  const pts = S.stroke;
-  if (!pts || pts.length < 2) return;
+  const raw = S.stroke;
+  if (!raw || raw.length < 2) return;
+  // straight segments only: the path is simplified to its corners, no curves
+  const pts = simplifyPath(raw, 6);
   ctx.save();
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
+  ctx.lineCap = 'butt';
+  ctx.lineJoin = 'miter';
+  ctx.miterLimit = 8;
   ctx.shadowColor = 'rgba(250,250,250,.85)';
   ctx.shadowBlur = 18;
   ctx.strokeStyle = 'rgba(250,250,250,.95)';
@@ -766,7 +860,7 @@ function drawStroke() {
   ctx.stroke();
   ctx.restore();
 
-  const s = pts[0], e = pts[pts.length - 1];
+  const s = raw[0], e = raw[raw.length - 1];
   ctx.fillStyle = 'rgba(250,250,250,.9)';
   ctx.beginPath();
   ctx.arc(s.x, s.y, 4, 0, Math.PI * 2);
@@ -787,7 +881,7 @@ function drawSelection(now) {
   ctx.setLineDash([8, 7]);
   ctx.lineDashOffset = -(now / 40) % 15;
   if (inst.type === 'piano') roundRect(ctx, inst.x - 18, inst.y - 18, inst.w + 36, inst.h + 36, 18);
-  else if (inst.type === 'drum') ctx.arc(inst.cx, inst.cy, inst.r + 14, 0, Math.PI * 2);
+  else if (inst.type === 'drum') triPath(ctx, inst.tri, 1.12);
   else {
     const dx = inst.b.x - inst.a.x, dy = inst.b.y - inst.a.y;
     const len = Math.hypot(dx, dy) || 1;
@@ -842,14 +936,14 @@ function drawHand(now) {
     ctx.restore();
   }
   const color = S.mode === 2 ? '255,180,78' : S.mode === 3 ? '255,91,209' : '78,240,255';
-  const hot = clamp((S.penSpeed - 400) / 2200, 0, 1);
+  const hot = clamp(S.bendSmooth, 0, 1);   // the ring grows with the finger bend
   ctx.save();
   ctx.shadowColor = `rgba(${color},.9)`;
   ctx.shadowBlur = 18;
   ctx.strokeStyle = `rgba(${color},${0.55 + 0.4 * hot})`;
   ctx.lineWidth = 1.6;
   ctx.beginPath();
-  ctx.arc(p.x, p.y, 11 + Math.sin(now / 220) * 1.4, 0, Math.PI * 2);
+  ctx.arc(p.x, p.y, 9 + hot * 14 + Math.sin(now / 220) * 1.4, 0, Math.PI * 2);
   ctx.stroke();
   ctx.fillStyle = `rgba(${color},.98)`;
   ctx.beginPath();
@@ -889,7 +983,7 @@ function draw(now) {
 // ---------------------------------------------------------------- HUD
 const MODE_TEXT = {
   0: 'Waiting for hand',
-  1: 'Draw - square / circle / line',
+  1: 'Draw - square / triangle / line',
   2: 'Moving',
   3: 'Erase',
 };
@@ -902,6 +996,11 @@ function updateHud(force) {
   ui.modeText.textContent = MODE_TEXT[S.mode] || MODE_TEXT[0];
   ui.modeChip.className = 'chip ' + (MODE_CLASS[S.mode] || '');
   ui.countNum.textContent = String(S.instruments.length);
+  if (ui.pressNum) {
+    const b = Math.round(S.bendSmooth * 100);
+    ui.pressNum.textContent = String(b);
+    ui.pressChip.className = 'chip ghost' + (b > 60 ? ' hot' : b > 12 ? ' mid' : '');
+  }
   ui.fpsChip.textContent = S.fps ? Math.round(S.fps) + ' fps' : '—';
 }
 
@@ -912,6 +1011,7 @@ function frame(now) {
   S.lastFrame = now;
   if (dt > 0 && dt < 500) S.fps = S.fps ? S.fps * 0.92 + (1000 / dt) * 0.08 : 1000 / dt;
 
+  S.frames = (S.frames || 0) + 1;
   if (S.phase === 'live') {
     update(now);
     draw(now);
@@ -988,7 +1088,7 @@ async function startCamera() {
   starting = false;
   ui.loader.classList.add('hidden');
   S.phase = 'live';
-  toast('Raise one finger and draw a square, a circle or a line', 2600);
+  toast('Raise one finger and draw a square, a triangle or a line', 2600);
 }
 
 function showError(msg) {
@@ -1022,6 +1122,11 @@ canvas.addEventListener('pointermove', (e) => {
   S.demoPos = { x: e.clientX - r.left, y: e.clientY - r.top };
   S.demoPresent = true;
 });
+canvas.addEventListener('pointerdown', (e) => {
+  if (S.source !== 'demo') return;
+  S.demoBend = e.shiftKey ? 1 : 0.6;   // mouse has no joints: hold to press, shift = hard
+});
+window.addEventListener('pointerup', () => { S.demoBend = 0; });
 canvas.addEventListener('pointerleave', () => {
   if (S.source !== 'demo') return;
   S.demoPresent = false;
@@ -1072,16 +1177,66 @@ function synthShape(type, cx, cy) {
       }
     }
     push(cx - s / 2, cy - s / 2);
-  } else if (type === 'circle') {
-    const r = 130;
-    for (let i = 0; i <= 120; i++) {
-      const a = (i / 120) * Math.PI * 2;
-      push(cx + Math.cos(a) * r, cy + Math.sin(a) * r);
+  } else if (type === 'triangle') {
+    const r = 150;
+    const v = [0, 1, 2].map((i) => {
+      const a = -Math.PI / 2 + (i * Math.PI * 2) / 3;
+      return { x: cx + Math.cos(a) * r, y: cy + Math.sin(a) * r };
+    });
+    for (let i = 0; i < 3; i++) {
+      const a = v[i], b = v[(i + 1) % 3];
+      for (let k = 0; k < 30; k++) {
+        const t = k / 30;
+        push(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+      }
     }
+    push(v[0].x, v[0].y);
   } else {
     for (let i = 0; i <= 60; i++) push(cx - 260 + i * 9, cy + i * 0.6);
   }
   return createFromStroke(pts);
+}
+
+// test hook: a synthetic hand whose index tip sits at (nx, ny) in image space
+// and whose index finger is bent by `bend` (0 straight, 1 fully curled)
+function synthHand(nx, ny, bend = 0) {
+  const L = 0.052;
+  const th1 = (bend * 82 * Math.PI) / 180;
+  const th2 = (bend * 74 * Math.PI) / 180;
+  const rot = (v, a) => ({ x: v.x * Math.cos(a) + v.y * Math.sin(a), y: -v.x * Math.sin(a) + v.y * Math.cos(a) });
+  const mcp5 = { x: nx, y: ny + 3 * L };
+  const d1 = { x: 0, y: -1 };
+  const d2 = rot(d1, th1);
+  const d3 = rot(d2, th2);
+  const p6 = { x: mcp5.x + d1.x * L, y: mcp5.y + d1.y * L };
+  const p7 = { x: p6.x + d2.x * L, y: p6.y + d2.y * L };
+  const p8 = { x: p7.x + d3.x * L, y: p7.y + d3.y * L };
+  const shift = { x: nx - p8.x, y: ny - p8.y };
+  const add = (p, s = 1) => ({ x: p.x + shift.x, y: p.y + shift.y, z: 0 });
+  const lm = new Array(21);
+  lm[5] = add(mcp5);
+  lm[6] = add(p6);
+  lm[7] = add(p7);
+  lm[8] = add(p8);
+  lm[0] = add({ x: mcp5.x, y: mcp5.y + 2.6 * L });
+  // thumb
+  lm[1] = add({ x: mcp5.x - 0.9 * L, y: mcp5.y + 2.1 * L });
+  lm[2] = add({ x: mcp5.x - 1.7 * L, y: mcp5.y + 1.4 * L });
+  lm[3] = add({ x: mcp5.x - 2.2 * L, y: mcp5.y + 0.8 * L });
+  lm[4] = add({ x: mcp5.x - 2.5 * L, y: mcp5.y + 0.3 * L });
+  // the three other fingers stay curled: this is a pointing hand
+  const base = [9, 13, 17];
+  const lens = [1.0, 1.15, 0.95];
+  base.forEach((b, i) => {
+    const k = lens[i];
+    const mcp = { x: mcp5.x + (i + 1) * 0.9 * L, y: mcp5.y + 0.1 * L };
+    // folded back into the palm: not an extended finger
+    lm[b] = add(mcp);
+    lm[b + 1] = add({ x: mcp.x + 0.06 * L, y: mcp.y - 0.55 * k * L });
+    lm[b + 2] = add({ x: mcp.x + 0.1 * L, y: mcp.y + 0.35 * k * L });
+    lm[b + 3] = add({ x: mcp.x + 0.14 * L, y: mcp.y + 0.9 * k * L });
+  });
+  return lm;
 }
 
 // ---------------------------------------------------------------- boot
@@ -1109,7 +1264,7 @@ window.__stage = {
       instruments: S.instruments.map((i) => ({
         type: i.type,
         ...(i.type === 'piano' ? { x: Math.round(i.x), y: Math.round(i.y), w: Math.round(i.w), h: Math.round(i.h), keys: i.keys.length } : {}),
-        ...(i.type === 'drum' ? { cx: Math.round(i.cx), cy: Math.round(i.cy), r: Math.round(i.r) } : {}),
+        ...(i.type === 'drum' ? { cx: Math.round(i.cx), cy: Math.round(i.cy), r: Math.round(i.r), tri: i.tri.map((q) => [Math.round(q.x), Math.round(q.y)]) } : {}),
         ...(i.type === 'guitar' ? { midi: i.midi, note: noteName(i.midi) } : {}),
       })),
       stroke: S.stroke.length,
@@ -1175,12 +1330,38 @@ window.__stage = {
   peak() { return audio.peak(); },
   speed() { return Math.round(S.penSpeed); },
   lastSound() { return S.lastSound || null; },
+  bend(lm) { return fingerBend(lm); },
+  pressure(bend) { return pressureToVel(bend); },
+  tick(n = 1, step = 16) {
+    let t = performance.now();
+    for (let i = 0; i < n; i++) { t += step; update(t); }
+    return S.frames || 0;
+  },
+  pressureNow() { return { bend: +S.bendSmooth.toFixed(3), vel: pressVel(), pressing: isPressing(), frames: S.frames || 0, sim: !!(S.sim && S.sim.landmarks), hand: !!S.hand }; },
+  setBend(v) { S.demoBend = v; S.bendSmooth = v; return S.bendSmooth; },
+  drumTri(index = 0) {
+    const d = S.instruments.filter((i) => i.type === 'drum')[index];
+    return d ? { tri: d.tri, inradius: d.inradius, cx: d.cx, cy: d.cy } : null;
+  },
   drumHits(index = 0) {
     const d = S.instruments.filter((i) => i.type === 'drum')[index];
     return d ? d.hits.map((h) => ({ edge: h.edge, v: h.v })) : [];
   },
   strokePoints() { return S.stroke.map((p) => ({ x: Math.round(p.x), y: Math.round(p.y) })); },
   contacts() { return S.contacts.length; },
+  simHand(x, y, bend = 0) {
+    if (S.phase !== 'live') startDemo();
+    S.source = 'demo';
+    video.classList.add('hidden');
+    const vw = video.videoWidth || 1280, vh = video.videoHeight || 720;
+    const scale = Math.max(view.w / vw, view.h / vh);
+    const dw = vw * scale, dh = vh * scale;
+    const ox = (view.w - dw) / 2, oy = (view.h - dh) / 2;
+    const nx = (view.w - x - ox) / dw;
+    const ny = (y - oy) / dh;
+    S.sim = { landmarks: synthHand(nx, ny, bend) };
+    return S.sim.landmarks;
+  },
   simLandmarks(lm) {
     if (S.phase !== 'live') startDemo();
     S.sim = lm ? { landmarks: lm } : null;

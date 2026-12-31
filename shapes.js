@@ -1,6 +1,8 @@
 // Recognise the shape drawn in the air.
 // Input: {x,y,t} points in screen space (CSS px).
-// Output: {type:'square'|'circle'|'swipe', ...} or null.
+// Output: {type:'square'|'triangle'|'swipe', ...} or null.
+// The ink is a polyline: every stroke is simplified to straight segments (RDP),
+// so there are no curves anywhere - a triangle is a triangle, a square a square.
 
 export function dist(a, b) {
   return Math.hypot(a.x - b.x, a.y - b.y);
@@ -10,6 +12,20 @@ export function pathLength(pts) {
   let L = 0;
   for (let i = 1; i < pts.length; i++) L += dist(pts[i - 1], pts[i]);
   return L;
+}
+
+// Ramer-Douglas-Peucker: keep only the points that carry the shape.
+// The result is the polyline that gets drawn and measured - straight segments only.
+export function simplifyPath(pts, eps = 5) {
+  if (!pts || pts.length < 3) return (pts || []).slice();
+  return rdp(pts, eps);
+}
+
+function perpDistance(p, a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-6) return dist(p, a);
+  return Math.abs(dx * (a.y - p.y) - (a.x - p.x) * dy) / len;
 }
 
 // evenly spaced points along the path
@@ -124,6 +140,36 @@ function countCorners(turns, thr = 26, minGap = 10) {
   return count;
 }
 
+// the corners themselves, taken from the simplified polyline
+function cornerPoints(pts, closed) {
+  const body = closed ? pts.slice(0, -1) : pts.slice();
+  if (body.length < 3) return body;
+  let turns = 0;
+  let best = null;
+  const corners = [];
+  for (let i = 0; i < body.length; i++) {
+    const prev = body[(i - 1 + body.length) % body.length];
+    const here = body[i];
+    const next = body[(i + 1) % body.length];
+    const v1x = here.x - prev.x, v1y = here.y - prev.y;
+    const v2x = next.x - here.x, v2y = next.y - here.y;
+    const n1 = Math.hypot(v1x, v1y) || 1, n2 = Math.hypot(v2x, v2y) || 1;
+    const cos = Math.max(-1, Math.min(1, (v1x * v2x + v1y * v2y) / (n1 * n2)));
+    const ang = (Math.acos(cos) * 180) / Math.PI;
+    if (ang > 18) corners.push({ p: here, ang });
+  }
+  if (corners.length >= 3) return corners.slice(0, 4).map((c) => c.p);
+  // fall back: take the three points furthest apart on the outline
+  const all = body.slice();
+  const a = all[0];
+  const far = (q) => Math.max(...all.map((r) => dist(q, r)));
+  let b = all[0], bd = -1;
+  for (const q of all) { const d = dist(a, q); if (d > bd) { bd = d; b = q; } }
+  let c = all[0]; let cd = -1;
+  for (const q of all) { const d = perpDistance(q, a, b); if (d > cd) { cd = d; c = q; } }
+  return [a, b, c];
+}
+
 export function classifyStroke(rawPoints, opts = {}) {
   const minLen = opts.minLength ?? 110;
   // drop points that are very close together (hand tremor)
@@ -143,7 +189,7 @@ export function classifyStroke(rawPoints, opts = {}) {
   const straightness = gap / total;                   // 1 = a straight line
   const center = centroidOf(pts);
 
-  // radius statistics (for the circle)
+  // radius statistics
   let sum = 0, sum2 = 0;
   for (const p of pts) {
     const r = dist(p, center);
@@ -158,22 +204,20 @@ export function classifyStroke(rawPoints, opts = {}) {
   const turn = percentile(turns, 0.92);
   const corners = countCorners(turns, 26, 10);
   const fill = bb.w > 1 && bb.h > 1 ? polygonArea(smooth) / (bb.w * bb.h) : 0;
-
-  const base = { bbox: bb, center, meanR, cv, turn, corners, fill, closedness, straightness, length: total };
   const aspect = bb.w > 1 && bb.h > 1 ? Math.min(bb.w, bb.h) / Math.max(bb.w, bb.h) : 0;
 
-  // ---------- closed: circle or square ----------
-  if (closedness > 0.55) {
-    const squareish = corners >= 3 && fill > 0.55 && turn > 24;
-    const circleish = turn < 30 && cv < 0.35 && aspect > 0.35;
-    if (circleish && !squareish) {
-      return { type: 'circle', score: (1 - turn / 90) * closedness, ...base };
-    }
-    if (squareish) {
+  const base = { bbox: bb, center, meanR, cv, turn, corners, fill, closedness, straightness, length: total, aspect };
+
+  // ---------- closed: square (fills the box) or triangle (fills half of it) ----------
+  if (closedness > 0.5) {
+    const simplified = rdp(smooth, Math.max(8, total * 0.05));
+    const vertices = cornerPoints(simplified, true);
+    if (fill >= 0.72 && corners >= 3) {
       return { type: 'square', score: Math.min(1, fill) * closedness, ...base };
     }
-    if (turn < 45 && cv < 0.45) return { type: 'circle', score: 0.5, ...base };
-    if (corners >= 2 && fill > 0.45) return { type: 'square', score: 0.5, ...base };
+    if (fill >= 0.3 && fill < 0.72 && aspect > 0.28 && vertices.length === 3 && corners >= 2) {
+      return { type: 'triangle', score: (1 - Math.abs(fill - 0.5) * 2) * closedness, vertices, ...base };
+    }
     return null;
   }
 
