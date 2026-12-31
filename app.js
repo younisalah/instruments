@@ -16,6 +16,7 @@ const ui = {
   demoBar: $('demoBar'),
   pressChip: $('pressChip'), pressNum: $('pressNum'),
   recBtn: $('btnRec'), btnLoop: $('btnLoop'), recTime: $('recTime'),
+  infoBtn: $('btnInfo'), infoPanel: $('infoPanel'),
   scope: $('scope'), corner: $('corner'),
 };
 
@@ -66,6 +67,7 @@ const S = {
   bend: 0,               // index finger bend, 0 = straight, 1 = fully curled
   bendSmooth: 0,
   demoBend: 0,           // mouse mode has no joints: pointer down = pressing
+  dots: [],              // deliberate dots: made by bending the finger while drawing
   audioData: null,       // live analyser reading (rms, peak, spectrum)
   level: 0,              // 0..1 loudness, smoothed, drives the scope and the disc
   lastDetect: 0,
@@ -635,7 +637,14 @@ function update(now) {
     touchFrame(p, S.prevTip, now);
     if (S.mode === 1) {
       if (!overInstrument) S.strokeBlocked = false;
-      if (!overInstrument && !S.strokeBlocked) {
+      if (!overInstrument && !S.strokeBlocked && isPressing()) {
+        // a bent finger places a dot on purpose
+        const ld = S.dots[S.dots.length - 1];
+        if (!ld || Math.hypot(p.x - ld.x, p.y - ld.y) > 14) {
+          S.dots.push({ x: p.x, y: p.y, t: now });
+          if (S.dots.length > 80) S.dots.shift();
+        }
+      } else if (!overInstrument && !S.strokeBlocked) {
       const last = S.stroke[S.stroke.length - 1];
       const jump = last ? Math.hypot(p.x - last.x, p.y - last.y) : 0;
       if (last && jump > Math.max(150, view.w * 0.16)) {
@@ -866,17 +875,21 @@ function drawStroke() {
   for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
   ctx.stroke();
   ctx.restore();
+}
 
-  const s = raw[0], e = raw[raw.length - 1];
-  ctx.fillStyle = 'rgba(250,250,250,.9)';
-  ctx.beginPath();
-  ctx.arc(s.x, s.y, 4, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(189,189,189,.85)';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.arc(e.x, e.y, 7, 0, Math.PI * 2);
-  ctx.stroke();
+// dots only come from a bent finger, never from the path itself
+function drawDots() {
+  if (!S.dots.length) return;
+  for (const d of S.dots) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(250,250,250,.95)';
+    ctx.shadowColor = 'rgba(250,250,250,.7)';
+    ctx.shadowBlur = 12;
+    ctx.beginPath();
+    ctx.arc(d.x, d.y, 4.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
 }
 
 function drawSelection(now) {
@@ -983,6 +996,7 @@ function draw(now) {
   }
   drawSelection(now);
   if (S.mode === 1) drawStroke();
+  drawDots();
   drawContacts(now);
   drawHand(now);
   drawScope(now);
@@ -1167,6 +1181,13 @@ window.addEventListener('keydown', (e) => {
   }
 });
 
+if (ui.infoBtn && ui.infoPanel) {
+  ui.infoBtn.addEventListener('click', () => {
+    const open = ui.infoPanel.classList.toggle('hidden') === false;
+    ui.infoBtn.classList.toggle('on', open);
+    ui.infoBtn.setAttribute('aria-expanded', String(open));
+  });
+}
 if (ui.recBtn) ui.recBtn.addEventListener('click', toggleRecord);
 if (ui.btnLoop) ui.btnLoop.addEventListener('click', toggleLoop);
 
@@ -1418,19 +1439,23 @@ function drawCorner(now) {
   }
 }
 
-function toggleRecord() {
+async function toggleRecord() {
   if (!deck.rec) {
-    if (!audio.ctx) audio.start();
+    if (!audio.ctx) await audio.start();
     if (!audio.startRecorder()) { toast('Sound is not ready yet', 1600); return; }
     deck.rec = true;
     ui.recBtn.classList.add('on');
     ui.recTime.textContent = '0.0s';
     toast('Recording', 1100);
+    // the microphone goes into the take, the scope and the corner disc
+    const mic = await audio.startMic();
+    if (!mic) toast('Recording · microphone blocked', 2200);
     return;
   }
   deck.rec = false;
   ui.recBtn.classList.remove('on');
   const take = audio.stopRecorder();
+  audio.stopMic();
   if (!take) { toast('Nothing recorded', 1500); return; }
   deck.takes++;
   deck.lastTake = { bytes: take.wav.size, seconds: +take.seconds.toFixed(2) };
@@ -1626,7 +1651,7 @@ window.__stage = {
     if (!p) return [];
     return [...p.pressed.entries()].map(([midi, o]) => ({ midi, v: o.v, t: Math.round(o.t) }));
   },
-  clear() { S.instruments = []; S.stroke = []; updateHud(true); },
+  clear() { S.instruments = []; S.stroke = []; S.dots = []; updateHud(true); },
   deck() {
     return {
       rec: deck.rec, loop: deck.loop, takes: deck.takes, lastTake: deck.lastTake,
@@ -1635,6 +1660,7 @@ window.__stage = {
       spectrumPeak: S.audioData && S.audioData.spectrum ? Math.max(...S.audioData.spectrum) : 0,
       scopeInk: inkOf(ui.scope), cornerInk: inkOf(ui.corner),
       recTime: ui.recTime ? ui.recTime.textContent : null,
+      mic: audio.micOn(), micError: audio.micError || null, dots: S.dots.length,
       loopDisabled: ui.btnLoop ? ui.btnLoop.disabled : null,
     };
   },
