@@ -229,7 +229,7 @@ export function classifyStroke(rawPoints, opts = {}) {
     if (fill >= 0.72 && corners >= 3) {
       return { type: 'square', score: Math.min(1, fill) * closedness, ...base };
     }
-    if (fill >= 0.3 && fill < 0.72 && aspect > 0.28) {
+    if (fill >= 0.34 && fill < 0.66 && aspect > 0.28) {
       let vertices;
       const list = cornerList(simplified, true);
       if (list.length >= 3) {
@@ -248,5 +248,56 @@ export function classifyStroke(rawPoints, opts = {}) {
   if (straightness > 0.72 && total > 120) {
     return { type: 'swipe', score: straightness, start, end, ...base };
   }
-  return null;
+
+  // ---------- nothing exact: snap to the nearest shape that makes sense ----------
+  return snapFit(pts, bb, start, end, center);
+}
+
+// Fit the stroke against each ideal shape and take the closest one. A rough
+// drawing becomes the shape it was meant to be, built from the ideal geometry.
+function meanErr(pts, poly) {
+  let sum = 0;
+  for (const p of pts) {
+    let m = Infinity;
+    for (let i = 0; i < poly.length - 1; i++) {
+      const a = poly[i], b = poly[i + 1];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const len2 = dx * dx + dy * dy || 1;
+      let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2;
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      m = Math.min(m, Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy)));
+    }
+    sum += m;
+  }
+  return sum / Math.max(1, pts.length);
+}
+
+function snapFit(pts, bb, start, end, center) {
+  if (pts.length < 6) return null;
+  const scale = Math.max(bb.w, bb.h, 1);
+  const cands = [];
+  cands.push({ type: 'swipe', err: meanErr(pts, [start, end]), start, end });
+  const sq = [
+    { x: bb.x, y: bb.y }, { x: bb.x + bb.w, y: bb.y },
+    { x: bb.x + bb.w, y: bb.y + bb.h }, { x: bb.x, y: bb.y + bb.h },
+    { x: bb.x, y: bb.y },
+  ];
+  cands.push({ type: 'square', err: meanErr(pts, sq) });
+  const t1 = [
+    { x: center.x, y: bb.y }, { x: bb.x + bb.w, y: bb.y + bb.h },
+    { x: bb.x, y: bb.y + bb.h }, { x: center.x, y: bb.y },
+  ];
+  const t2 = [
+    { x: bb.x, y: bb.y }, { x: bb.x + bb.w, y: bb.y },
+    { x: center.x, y: bb.y + bb.h }, { x: bb.x, y: bb.y },
+  ];
+  const e1 = meanErr(pts, t1), e2 = meanErr(pts, t2);
+  cands.push({ type: 'triangle', err: Math.min(e1, e2), vertices: (e1 <= e2 ? t1 : t2).slice(0, 3) });
+  for (const c of cands) c.score = Math.max(0, 1 - c.err / (scale * 0.22));
+  cands.sort((a, b) => b.score - a.score);
+  const best = cands[0];
+  if (!best || best.score < 0.3) return null;
+  const out = { type: best.type, score: best.score, snapped: true, bbox: bb, center, start, end };
+  if (best.vertices) out.vertices = best.vertices;
+  return out;
 }
