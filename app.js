@@ -1,7 +1,7 @@
 // HANDS - one page: camera + hand tracking (MediaPipe) + shapes that become instruments.
-import { AudioEngine, noteName } from './audio.js';
-import { PenFilter } from './track.js';
-import { classifyStroke, simplifyPath } from './shapes.js';
+import { AudioEngine, noteName } from './audio.js?v=9';
+import { PenFilter } from './track.js?v=9';
+import { classifyStroke, simplifyPath } from './shapes.js?v=9';
 
 const $ = (id) => document.getElementById(id);
 const video = $('cam');
