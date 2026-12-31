@@ -15,6 +15,8 @@ const ui = {
   loaderText: $('loaderText'), introNote: $('introNote'),
   demoBar: $('demoBar'),
   pressChip: $('pressChip'), pressNum: $('pressNum'),
+  recBtn: $('btnRec'), btnLoop: $('btnLoop'), recTime: $('recTime'),
+  scope: $('scope'), corner: $('corner'),
 };
 
 const view = { w: 0, h: 0, dpr: 1 };
@@ -64,6 +66,8 @@ const S = {
   bend: 0,               // index finger bend, 0 = straight, 1 = fully curled
   bendSmooth: 0,
   demoBend: 0,           // mouse mode has no joints: pointer down = pressing
+  audioData: null,       // live analyser reading (rms, peak, spectrum)
+  level: 0,              // 0..1 loudness, smoothed, drives the scope and the disc
   lastDetect: 0,
   demoFingers: 1,
   demoPos: null,
@@ -591,6 +595,9 @@ function update(now) {
   else hand = readCameraHand(now);
 
   S.hand = hand;
+  S.audioData = audio.levels();
+  const rms = S.audioData.rms;
+  S.level = S.level + (clamp(rms * 5.5, 0, 1) - S.level) * 0.35;
   S.bend = hand ? (hand.bend || 0) : 0;
   S.bendSmooth = S.bendSmooth + (S.bend - S.bendSmooth) * 0.5;
   const dt = clamp(now - (S.penAt || now - 16), 1, 120);
@@ -715,7 +722,7 @@ function drawPiano(inst, now) {
     const hitVel = pr ? pr.v : 1;
     const lit = now - pressedAt < 300 ? (1 - (now - pressedAt) / 300) * (0.55 + 0.45 * hitVel) : 0;
     const g = ctx.createLinearGradient(0, k.y, 0, k.y + k.h);
-    g.addColorStop(0, lit > 0 ? 'rgba(255,120,220,1)' : '#212121');
+    g.addColorStop(0, lit > 0 ? 'rgba(250,250,250,1)' : '#212121');
     g.addColorStop(1, lit > 0 ? 'rgba(189,189,189,.8)' : '#0d0d0d');
     ctx.save();
     if (lit > 0) { ctx.shadowColor = 'rgba(189,189,189,.95)'; ctx.shadowBlur = 28 * lit; }
@@ -810,7 +817,7 @@ function drawDrum(inst, now) {
   g.addColorStop(0.55, 'rgba(45,45,45,.88)');
   g.addColorStop(1, 'rgba(20,20,20,.9)');
   ctx.save();
-  ctx.shadowColor = 'rgba(255,140,60,.45)';
+  ctx.shadowColor = 'rgba(250,250,250,.38)';
   ctx.shadowBlur = 30;
   ctx.fillStyle = g;
   triPath(ctx, inst.tri);
@@ -935,7 +942,7 @@ function drawHand(now) {
     }
     ctx.restore();
   }
-  const color = S.mode === 2 ? '255,180,78' : S.mode === 3 ? '255,91,209' : '78,240,255';
+  const color = S.mode === 2 ? '224,224,224' : S.mode === 3 ? '158,158,158' : '250,250,250';
   const hot = clamp(S.bendSmooth, 0, 1);   // the ring grows with the finger bend
   ctx.save();
   ctx.shadowColor = `rgba(${color},.9)`;
@@ -978,6 +985,8 @@ function draw(now) {
   if (S.mode === 1) drawStroke();
   drawContacts(now);
   drawHand(now);
+  drawScope(now);
+  drawCorner(now);
 }
 
 // ---------------------------------------------------------------- HUD
@@ -996,6 +1005,7 @@ function updateHud(force) {
   ui.modeText.textContent = MODE_TEXT[S.mode] || MODE_TEXT[0];
   ui.modeChip.className = 'chip ' + (MODE_CLASS[S.mode] || '');
   ui.countNum.textContent = String(S.instruments.length);
+  if (ui.recTime) ui.recTime.textContent = (deck.rec ? audio.recordedSeconds() : (deck.lastTake ? deck.lastTake.seconds : 0)).toFixed(1) + 's';
   if (ui.pressNum) {
     const b = Math.round(S.bendSmooth * 100);
     ui.pressNum.textContent = String(b);
@@ -1149,11 +1159,16 @@ window.addEventListener('keydown', (e) => {
     S.skeleton = S.skeleton === 'auto' ? 'on' : S.skeleton === 'on' ? 'off' : 'auto';
     toast(S.skeleton === 'auto' ? 'Outline: idle only' : S.skeleton === 'on' ? 'Outline: always' : 'Outline: off', 1100);
   }
+  if (e.key === 'r' || e.key === 'R') toggleRecord();
+  if (e.key === 'l' || e.key === 'L') toggleLoop();
   if (e.key === 'd' || e.key === 'D') {
     const on = document.body.classList.toggle('dim');
     toast(on ? 'Background dimmed' : 'Background normal', 1100);
   }
 });
+
+if (ui.recBtn) ui.recBtn.addEventListener('click', toggleRecord);
+if (ui.btnLoop) ui.btnLoop.addEventListener('click', toggleLoop);
 
 for (const b of document.querySelectorAll('#demoBar [data-shape]')) {
   b.addEventListener('click', () => {
@@ -1239,11 +1254,230 @@ function synthHand(nx, ny, bend = 0) {
   return lm;
 }
 
+// ---------------------------------------------------------------- deck: record, loop, scope
+// Everything here reads the real audio: the analyser's RMS/peak/spectrum and the
+// samples the recorder captures. Nothing is a fake animation.
+const deck = {
+  sctx: null, cctx: null,
+  buf: null, bctx: null,       // offscreen spectrum history, drawn 1px at a time
+  grain: null, filaments: null,
+  rec: false, loop: false, takes: 0, lastTake: null,
+  lastScope: 0, lastCorner: 0, hitAt: 0,
+};
+
+function makeGrain(size) {
+  const c = document.createElement('canvas');
+  c.width = size; c.height = size;
+  const x = c.getContext('2d');
+  const img = x.createImageData(size, size);
+  for (let i = 0; i < size * size; i++) {
+    const v = Math.random();
+    const g = v > 0.88 ? 250 : v > 0.62 ? 150 : v > 0.3 ? 64 : 10;
+    img.data[i * 4] = g;
+    img.data[i * 4 + 1] = g;
+    img.data[i * 4 + 2] = g;
+    img.data[i * 4 + 3] = 255;
+  }
+  x.putImageData(img, 0, 0);
+  return c;
+}
+
+function makeFilament() {
+  const pts = [];
+  let x = Math.random(), y = Math.random();
+  for (let i = 0; i < 9; i++) {
+    pts.push({ x, y });
+    x = Math.min(1, Math.max(0, x + (Math.random() - 0.5) * 0.6));
+    y = Math.min(1, Math.max(0, y + (Math.random() - 0.5) * 0.6));
+  }
+  return pts;
+}
+
+function makeFilaments() {
+  return [0, 1, 2, 3, 4].map(makeFilament);
+}
+
+function initDeck() {
+  if (!ui.scope || !ui.corner) return;
+  deck.sctx = ui.scope.getContext('2d');
+  deck.cctx = ui.corner.getContext('2d');
+  deck.buf = document.createElement('canvas');
+  deck.buf.width = 168;
+  deck.buf.height = 52;
+  deck.bctx = deck.buf.getContext('2d');
+  deck.bctx.fillStyle = '#000';
+  deck.bctx.fillRect(0, 0, deck.buf.width, deck.buf.height);
+  deck.grain = makeGrain(150);
+  deck.filaments = makeFilaments();
+  sizeDeck();
+}
+
+function sizeDeck() {
+  if (!ui.scope) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  for (const cv of [ui.scope, ui.corner]) {
+    const r = cv.getBoundingClientRect();
+    cv.width = Math.max(1, Math.round(r.width * dpr));
+    cv.height = Math.max(1, Math.round(r.height * dpr));
+  }
+  if (deck.cctx) deck.cctx.lineJoin = 'round';
+}
+
+function drawScope(now) {
+  if (!deck.sctx || !deck.buf) return;
+  if (now - deck.lastScope < 33) return;
+  deck.lastScope = now;
+  const W = deck.buf.width, H = deck.buf.height, cy = (H - 1) / 2;
+  const b = deck.bctx;
+  // the history scrolls one column per frame
+  b.globalCompositeOperation = 'copy';
+  b.drawImage(deck.buf, -1, 0);
+  b.globalCompositeOperation = 'source-over';
+
+  const spec = S.audioData && S.audioData.spectrum;
+  const level = S.level || 0;
+  for (let y = 0; y < H; y++) {
+    const d = Math.abs(y - cy) / cy;                     // 0 = centre, 1 = edge
+    let v = 0;
+    if (spec) {
+      const bin = Math.min(spec.length - 1, Math.floor(Math.pow(d, 1.7) * spec.length * 0.42));
+      v = spec[bin] / 255;
+    }
+    v = v * 0.9 + level * 0.45 * (1 - d);
+    if (v < 0.05) continue;
+    const q = Math.round(v * 4) / 4;                     // coarse steps: pixel look
+    const g = Math.round(34 + 221 * q);
+    b.fillStyle = 'rgb(' + g + ',' + g + ',' + g + ')';
+    b.fillRect(W - 1, y, 1, 1);
+  }
+  // a torn band now and then: the glitch in the reference image
+  if (Math.random() < 0.3 && level > 0.02) {
+    const bandY = Math.floor(Math.random() * (H - 8));
+    const bandH = 2 + Math.floor(Math.random() * 6);
+    const shift = Math.round((Math.random() - 0.5) * 9);
+    b.drawImage(deck.buf, 0, bandY, W, bandH, shift, bandY, W, bandH);
+  }
+
+  const c = deck.sctx, cw = ui.scope.width, ch = ui.scope.height;
+  c.imageSmoothingEnabled = false;
+  c.clearRect(0, 0, cw, ch);
+  c.drawImage(deck.buf, 0, 0, W, H, 0, 0, cw, ch);
+  // the centre line, so an empty scope still reads as an instrument
+  c.fillStyle = 'rgba(158,158,158,.28)';
+  c.fillRect(0, Math.round(ch / 2), cw, Math.max(1, Math.round(ch / H)));
+}
+
+function drawCorner(now) {
+  if (!deck.cctx || !deck.grain) return;
+  if (now - deck.lastCorner < 50) return;
+  deck.lastCorner = now;
+  const c = deck.cctx, W = ui.corner.width, H = ui.corner.height;
+  const level = S.level || 0;
+  const cx = W / 2, cy = H / 2;
+  const r = W * 0.46 * (1 + level * 0.1);
+  c.clearRect(0, 0, W, H);
+
+  c.save();
+  c.beginPath();
+  c.arc(cx, cy, r, 0, Math.PI * 2);
+  c.clip();
+  c.fillStyle = '#000';
+  c.fillRect(0, 0, W, H);
+  // the noise: brighter and denser the louder it gets
+  const gs = deck.grain.width;
+  const ox = Math.random() * gs, oy = Math.random() * gs;
+  c.globalAlpha = 0.3 + Math.min(0.62, level * 1.5);
+  for (let x = -gs; x < W + gs; x += gs) {
+    for (let y = -gs; y < H + gs; y += gs) c.drawImage(deck.grain, x - ox, y - oy);
+  }
+  c.globalAlpha = 1;
+  // the white threads, pushed around by the sound
+  c.strokeStyle = 'rgba(250,250,250,.8)';
+  c.lineWidth = Math.max(1, W / 100);
+  for (const f of deck.filaments) {
+    c.beginPath();
+    f.forEach((p, i) => {
+      const px = (0.1 + p.x * 0.8) * W + Math.sin(now / 320 + i * 1.3) * level * W * 0.09;
+      const py = (0.1 + p.y * 0.8) * H + Math.cos(now / 280 + i * 1.7) * level * H * 0.09;
+      if (i === 0) c.moveTo(px, py); else c.lineTo(px, py);
+    });
+    c.stroke();
+  }
+  c.restore();
+
+  c.strokeStyle = 'rgba(250,250,250,.45)';
+  c.lineWidth = Math.max(1, W / 90);
+  c.beginPath();
+  c.arc(cx, cy, r, 0, Math.PI * 2);
+  c.stroke();
+
+  // a fresh strike tears new threads
+  if (level > 0.14 && now - deck.hitAt > 240) {
+    deck.hitAt = now;
+    deck.filaments = makeFilaments();
+  }
+}
+
+function toggleRecord() {
+  if (!deck.rec) {
+    if (!audio.ctx) audio.start();
+    if (!audio.startRecorder()) { toast('Sound is not ready yet', 1600); return; }
+    deck.rec = true;
+    ui.recBtn.classList.add('on');
+    ui.recTime.textContent = '0.0s';
+    toast('Recording', 1100);
+    return;
+  }
+  deck.rec = false;
+  ui.recBtn.classList.remove('on');
+  const take = audio.stopRecorder();
+  if (!take) { toast('Nothing recorded', 1500); return; }
+  deck.takes++;
+  deck.lastTake = { bytes: take.wav.size, seconds: +take.seconds.toFixed(2) };
+  audio.setLoopBuffer(take.buffer);
+  ui.btnLoop.disabled = false;
+  const name = 'hands-take-' + deck.takes + '.wav';
+  const url = URL.createObjectURL(take.wav);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  toast('Saved ' + name + ' · ' + take.seconds.toFixed(1) + 's', 2400);
+}
+
+function toggleLoop() {
+  if (deck.loop) {
+    audio.setLoop(false);
+    deck.loop = false;
+    ui.btnLoop.classList.remove('on');
+    toast('Loop off', 1000);
+    return;
+  }
+  if (!audio.setLoop(true)) { toast('Record something first', 1500); return; }
+  deck.loop = true;
+  ui.btnLoop.classList.add('on');
+  toast('Loop on', 1000);
+}
+
+// how much is actually drawn on a canvas (for tests)
+function inkOf(cv) {
+  if (!cv || !cv.width) return 0;
+  const g = cv.getContext('2d');
+  const d = g.getImageData(0, 0, cv.width, cv.height).data;
+  let n = 0;
+  for (let i = 0; i < d.length; i += 4) if (d[i] + d[i + 1] + d[i + 2] > 40) n++;
+  return n;
+}
+
 // ---------------------------------------------------------------- boot
 const QS = new URLSearchParams(location.search);
 if (QS.has('paused')) S.paused = true;
-window.addEventListener('resize', resize);
+window.addEventListener('resize', () => { resize(); sizeDeck(); });
 resize();
+initDeck();
 requestAnimationFrame(frame);
 
 if (QS.get('autostart') === 'demo') startDemo();
@@ -1393,4 +1627,18 @@ window.__stage = {
     return [...p.pressed.entries()].map(([midi, o]) => ({ midi, v: o.v, t: Math.round(o.t) }));
   },
   clear() { S.instruments = []; S.stroke = []; updateHud(true); },
+  deck() {
+    return {
+      rec: deck.rec, loop: deck.loop, takes: deck.takes, lastTake: deck.lastTake,
+      seconds: audio.recordedSeconds(), level: +S.level.toFixed(3),
+      rms: +(S.audioData ? S.audioData.rms : 0).toFixed(4),
+      spectrumPeak: S.audioData && S.audioData.spectrum ? Math.max(...S.audioData.spectrum) : 0,
+      scopeInk: inkOf(ui.scope), cornerInk: inkOf(ui.corner),
+      recTime: ui.recTime ? ui.recTime.textContent : null,
+      loopDisabled: ui.btnLoop ? ui.btnLoop.disabled : null,
+    };
+  },
+  record(on) { if (!!on !== deck.rec) toggleRecord(); return deck.rec; },
+  loop(on) { if (!!on !== deck.loop) toggleLoop(); return deck.loop; },
+  playNote(midi = 60, vel = 0.8) { audio.playPiano(midi, vel); return true; },
 };
