@@ -90,7 +90,16 @@ function polygonArea(pts) {
 function rdp(pts, eps) {
   if (pts.length < 3) return pts.slice();
   let maxD = -1, idx = 0;
-  const a = pts[0], b = pts[pts.length - 1];
+  let a = pts[0], b = pts[pts.length - 1];
+  if (dist(a, b) < 1e-6) {
+    // closed path: the ends are the same point, so split on the farthest one
+    let far = 1, fd = -1;
+    for (let i = 1; i < pts.length; i++) {
+      const d = dist(a, pts[i]);
+      if (d > fd) { fd = d; far = i; }
+    }
+    b = pts[far];
+  }
   const ab = dist(a, b) || 1;
   for (let i = 1; i < pts.length - 1; i++) {
     const p = pts[i];
@@ -213,7 +222,9 @@ export function classifyStroke(rawPoints, opts = {}) {
 
   // ---------- closed: square (fills the box) or triangle (fills half of it) ----------
   if (closedness > 0.5) {
-    const simplified = rdp(smooth, Math.max(8, total * 0.05));
+    const body = smooth.slice();
+    if (body.length > 3 && dist(body[0], body[body.length - 1]) < 3) body.pop();
+    const simplified = rdp(body, Math.max(8, total * 0.05));
     // a square fills its box, a triangle fills half of it
     if (fill >= 0.72 && corners >= 3) {
       return { type: 'square', score: Math.min(1, fill) * closedness, ...base };
@@ -226,6 +237,8 @@ export function classifyStroke(rawPoints, opts = {}) {
       } else {
         vertices = spreadTriple(simplified);
       }
+      const spread = Math.max(dist(vertices[0], vertices[1]), dist(vertices[1], vertices[2]), dist(vertices[2], vertices[0]));
+      if (spread < 40) return null;
       return { type: 'triangle', score: (1 - Math.abs(fill - 0.5) * 2) * closedness, vertices, ...base };
     }
     return null;
